@@ -97,7 +97,7 @@ python agent.py report
 
 | File | What it is |
 |---|---|
-| `agent.py` | CLI only (run / backtest / journal / recall / research / learn / report / multi / diagnose / analyze / innovate / design / team / reflect / ir / hypothesise / statlearn / chart) |
+| `agent.py` | CLI only (run / backtest / journal / recall / research / learn / report / multi / diagnose / analyze / innovate / design / team / reflect / ir / hypothesise / statlearn / chart / coinflip) |
 | `graph.py` | LangGraph multi-agent system: supervisor, researcher, meta_agent, four parallel analysts, debate, trader, risk_agent, portfolio_manager, orchestrator, executor, critic, innovator, memory_agent, reflection_agent; `run_multi_agent`; interrupt-before-executor human-in-the-loop checkpoint (venv only) |
 | `analysts.py` | Four rule-based analysts (fundamentals, technical, market structure, news sentiment) over real market data / the Graham screen; `analyze_symbol` returns all four |
 | `debate.py` | Rule-based bull vs bear debate over the analyst reports (cited facts, scored); returns winner/verdict/rounds |
@@ -130,6 +130,7 @@ python agent.py report
 | `learning.py` | Post-trade review, lesson extraction, mistake log, pre-execution critique |
 | `research.py` | Web strategy research (DuckDuckGo HTML, free, no key): fetch, encode, backtest, record provenance |
 | `backtest.py` | Evaluation harness: costs included, return vs buy-and-hold and Nifty 50, win rate, max drawdown, expectancy, pass/fail verdict; v3 adds walk-forward validation (180d IS / 90d OOS / 90d step, 60-bar hold-out), metrics.py metrics per symbol and in aggregate, and a rule that no strategy can PASS without an out-of-sample result |
+| `coinflip.py` | Random-entry baseline (coin-flip) test: replays the same walk-forward OOS segments with random entries (same frequency, geometry sampled from the real strategy's own signals, coin-flip direction, same sizing/exits/costs); "beats random" only if real OOS expectancy exceeds the random distribution's 95th percentile. CLI: `agent.py coinflip --strategy <name> --sims 1000 --seed 42`. Real output in `RUN_LOG_COINFLIP.md` |
 | `metrics.py` | Pure risk/return metrics over an equity curve + per-trade P&L: Sharpe, Sortino, Calmar, CAGR, profit factor, max drawdown + drawdown duration, expectancy (Rs and R). Returns None on insufficient data, never a fabricated number; `python metrics.py` runs its self-test |
 | `agent.db` | SQLite state (created on first run) |
 | `portfolio.json`, `memory.json` | v1 state files — history only, no longer read |
@@ -587,6 +588,43 @@ negative and its hold-out (−₹61.71, 14 RT) does not confirm it.
 researched_bollinger_mean_reversion's hold-out is positive (+₹450.39)
 but on only 3 round trips — not evidence. No parameters were tuned to
 chase a pass.
+
+### Coin-flip test — the sixth check (real results, 30 Dec 2026; full output in `RUN_LOG_COINFLIP.md`)
+
+`python agent.py coinflip --strategy <name> --sims 1000 --seed 42`
+(system Python, no venv-only deps; `coinflip.py` is the module).
+The test replays the same walk-forward OOS segments as the harness
+and asks whether the strategy's *entries* carry any skill: 1,000
+simulations of random entries — same number of entries per segment as
+the real strategy, bracket geometry sampled from the real strategy's
+own BUY signals, direction a coin flip intraday, same sizing, exits,
+costs and cash. The only difference is entry selection. A strategy
+"beats random" only if its real OOS expectancy exceeds the 95th
+percentile of the random distribution. Beating random is not the same
+as making money — that is reported separately.
+
+| Strategy | Real OOS exp (RT) | Random mean | Random p95 | % sims beating real | Verdict | Profitable? |
+|---|---|---|---|---|---|---|
+| sma_rsi | −₹204.26 (8) | −₹143.38 | −₹63.32 | 91.1% | DOES NOT BEAT RANDOM | no |
+| orb (5m) | −₹45.72 (37) | −₹48.31 | +₹3.12 | 47.8% | DOES NOT BEAT RANDOM | no |
+| vwap_pullback (5m) | −₹0.83 (36) | −₹43.69 | −₹7.92 | 1.9% | BEATS RANDOM | no |
+| vwap_pullback_relvol | +₹1.80 (32) | −₹44.79 | −₹8.43 | 2.4% | BEATS RANDOM | yes (nominal) |
+
+Honest reading: vwap_pullback's entries carry real skill — random
+entries lose ₹44/trade in the same segments, the real entries lose
+₹0.83, and only 1.9% of random sims beat it — but the skill is too
+small to survive Indian costs. sma_rsi is *worse* than random
+(91.1% of random sims beat it): its crossover entries actively
+destroy value. orb is indistinguishable from random (47.8%). The
+relvol variant is the only nominally profitable one (+₹1.80/trade,
+about ₹58 total over 32 round trips) and stays DISABLED — the
+11-symbol validation already refuted it, and beating random on 3
+symbols in one window is consistent with a small-sample fluke. The
+real OOS numbers were cross-checked against a fresh walk-forward run
+the same day (exact match); they differ from `RUN_LOG_WF.md` for the
+intraday strategies because the rolling 60-session window moved by a
+day (orb 11 → 37 RT). Nothing was tuned to make any strategy pass —
+two of the four did not.
 
 ## Known limitations (read before claiming anything about this project)
 

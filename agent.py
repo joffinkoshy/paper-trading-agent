@@ -19,6 +19,7 @@ Commands (ARCHITECTURE.md s.6):
     python agent.py backtest --strategy orb --symbols RELIANCE.NS --days 60
     python agent.py backtest --all --days 270
     python agent.py backtest --all --walkforward --days 270
+    python agent.py coinflip --strategy vwap_pullback --sims 200 --seed 42
     python agent.py journal --days 7
     python agent.py recall --symbol TCS.NS
     python agent.py reindex
@@ -38,6 +39,7 @@ import argparse
 import sys
 
 import backtest
+import coinflip
 import journal
 import learning
 import memory
@@ -88,6 +90,19 @@ def cmd_backtest(args):
     if args.symbols:
         argv += ["--symbols", args.symbols]
     return backtest.main(argv)
+
+
+def cmd_coinflip(args):
+    """coinflip --strategy ... --symbols ... [--sims N] [--seed N]
+    -> coin-flip (random-baseline) test on the walk-forward OOS
+    segments. Exit 0 only when the strategy beats random."""
+    return coinflip.main([
+        "--strategy", args.strategy,
+        "--symbols", args.symbols,
+        "--sims", str(args.sims),
+        "--seed", str(args.seed),
+        "--days", str(args.days),
+    ])
 
 
 def cmd_statlearn(args):
@@ -800,6 +815,23 @@ def main(argv=None):
                       help="walk-forward validation + final hold-out; "
                            "only this mode can report PASS")
     p_bt.set_defaults(func=cmd_backtest)
+
+    p_cf = sub.add_parser(
+        "coinflip",
+        help="Coin-flip (random-baseline) test: does the strategy beat "
+             "random entries on the same walk-forward OOS segments?")
+    p_cf.add_argument("--strategy", default="sma_rsi",
+                      help="strategy name (vwap_pullback_relvol is "
+                           "reconstructed from the innovator's fixed "
+                           "parameters)")
+    p_cf.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
+    p_cf.add_argument("--sims", type=int, default=200,
+                      help="random simulations (default 200)")
+    p_cf.add_argument("--seed", type=int, default=42,
+                      help="RNG seed, fixed for reproducibility "
+                           "(default 42)")
+    p_cf.add_argument("--days", type=int, default=270)
+    p_cf.set_defaults(func=cmd_coinflip)
 
     p_sl = sub.add_parser("statlearn",
                           help="Learn a classifier strategy from data, "
