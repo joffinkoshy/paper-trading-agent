@@ -22,6 +22,37 @@ WFE > 0.5 is read as robust, 0.3-0.5 as weak, < 0.3 as likely overfit.
 When the mean IS return is <= 0 no efficiency is computable — the
 report says so instead of inventing a ratio.
 
+Short selling (intraday strategies only): a SELL signal — or an ORB
+downside break — with no open long opens a short; a BUY signal, a
+stop-hit, a target-hit or the 15:15 square-off covers it. Short P&L
+after costs flows into the same totals, and each per-symbol result
+reports ``short_round_trips``. Delivery strategies never short.
+
+ADX regime gate: ADX(14) is computed from the bars given (causally,
+value at index ``i`` from bars up to ``i`` only) and passed as
+ctx["adx14"] to every strategy evaluation, so strategies._adx_gate
+actually fires. Previously no adx14 was ever supplied and the gate
+never fired (see diagnosis.py's source comparison). For intraday
+replays the per-session eval bars are too short for ADX, so the ADX
+comes from the full fetched bar list for the symbol — a regime
+proxy, labelled ``adx14_source="full_bar_list_regime_proxy"`` in
+the result; for delivery replays it is ``"same_bar_list"``. The
+first ~28 bars of any replayed segment have no ADX yet, so the gate
+is skipped there (never guessed). The result also reports
+``adx_gate_holds`` (bars on which an evaluation returned HOLD for
+the ADX reason) and ``adx14_final``.
+
+Two-pass sizing (walk-forward only): each fold first replays its
+in-sample segment at fixed-fractional sizing and measures that
+segment's expectancy per strategy/symbol (win rate, avg win, avg
+loss from the IS round trips); the fold's out-of-sample leg is then
+sized with that measured expectancy at half-Kelly, or stays
+fixed-fractional when the IS expectancy is missing or non-positive.
+The sizing used is recorded per fold (``sizing``). The plain
+backtest keeps fixed-fractional sizing and only adds an informational
+``kelly_suggestion`` per symbol — what half-Kelly would have sized
+from that window's own measured expectancy.
+
 Verdict rules (v3 — stricter than v2)
 --------------------------------------
 NO strategy reports PASS without an out-of-sample result. The plain
@@ -86,6 +117,11 @@ import requests
 import metrics
 import risk
 import strategies
+
+try:
+    import indicators as _indicators
+except ImportError:  # pragma: no cover
+    _indicators = None
 
 try:
     import market as _market
@@ -352,13 +388,143 @@ def _bar_hhmm(bar):
     return s[11:16] if len(s) >= 16 and s[10] == " " else None
 
 
-def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
+def _short_setup_from_signal(strategy_name, sig, price):
+    """(stop, target) for an intraday short entry from a strategy Signal,
+    or None. Read as-is from the signal (strategies.py is not edited):
+    a SELL action with a stop above the entry and a target below it, or
+    — for orb / vwap_pullback — a breakdown reason (the ORB downside
+    break is reported as HOLD with the range in extra). The short bracket
+    mirrors the long ORB bracket: stop at the opposite end of the range
+    (or_high), target 1.5R below the entry. Returns None in delivery
+    mode and whenever no usable bracket can be derived.
+    """
+    if sig is None or price is None:
+        return None
+    if strategy_name not in ("orb", "vwap_pullback"):
+        return None
+    price = float(price)
+    if sig.action == "SELL":
+        stop, target = sig.stop, sig.target
+        if (stop is not None and target is not None
+                and float(stop) > price and float(target) < price):
+            return {"stop": float(stop), "target": float(target)}
+        return None
+    reason = str(sig.reason or "").lower()
+    if not any(m in reason for m in
+               ("downside", "break below", "short setup", "below range",
+                "below the range")):
+        return None
+    extra = sig.extra or {}
+    or_high, or_low = extra.get("or_high"), extra.get("or_low")
+    if or_high is None or or_low is None:
+        return None
+    stop = float(or_high)
+    if stop <= price:
+        return None
+    risk_dist = stop - price
+    return {"stop": round(stop, 2),
+            "target": round(price - 1.5 * risk_dist, 2)}
+
+
+def _expectancy_stats(pnls):
+    """{win_rate, avg_win, avg_loss} from after-cost round-trip P&Ls, or
+    None. None when there are no round trips, no wins, or no losses —
+    Kelly needs both sides measured; a one-sided sample cannot support
+    a payoff ratio, so no expectancy is claimed from it."""
+    if not pnls:
+        return None
+    wins = [p for p in pnls if p > 0]
+    losses = [-p for p in pnls if p <= 0]
+    if not wins or not losses:
+        return None
+    return {"win_rate": round(len(wins) / len(pnls), 4),
+            "avg_win": round(sum(wins) / len(wins), 2),
+            "avg_loss": round(sum(losses) / len(losses), 2),
+            "n_round_trips": len(pnls)}
+
+
+def _kelly_suggestion(round_trip_pnls, capital):
+    """Informational half-Kelly suggestion from a window's own measured
+    expectancy — what half-Kelly WOULD size, not what was traded. The
+    plain backtest still sizes fixed-fractionally; this field only
+    reports the alternative. Expressed as risk rupees (no entry/stop is
+    invented for a hypothetical trade). Returns {"available": False,
+    "reason": ...} when no usable expectancy can be measured."""
+    stats = _expectancy_stats(round_trip_pnls or [])
+    if stats is None:
+        return {"available": False,
+                "reason": ("no usable measured expectancy in this window "
+                           "(need round trips with both wins and losses)"),
+                "note": "informational only — plain backtest sizes "
+                        "fixed-fractionally"}
+    f = risk.kelly_fraction(stats["win_rate"], stats["avg_win"],
+                            stats["avg_loss"])
+    if f is None or f <= 0:
+        return {"available": False,
+                "win_rate": stats["win_rate"],
+                "avg_win_rs": stats["avg_win"],
+                "avg_loss_rs": stats["avg_loss"],
+                "kelly_fraction": f,
+                "reason": ("measured expectancy gives no Kelly edge "
+                           f"(f*={f}) — half-Kelly would size 0"),
+                "note": "informational only — plain backtest sizes "
+                        "fixed-fractionally"}
+    half = f / 2.0
+    fixed = risk.POLICY["risk_per_trade"]
+    return {"available": True,
+            "win_rate": stats["win_rate"],
+            "avg_win_rs": stats["avg_win"],
+            "avg_loss_rs": stats["avg_loss"],
+            "kelly_fraction": round(f, 4),
+            "half_kelly_fraction": round(half, 4),
+            "half_kelly_risk_rs": round(capital * min(half, fixed), 2),
+            "fixed_fractional_risk_rs": round(capital * fixed, 2),
+            "note": ("informational only — plain backtest sizes "
+                     "fixed-fractionally; half-Kelly would risk "
+                     f"Rs {capital * min(half, fixed):,.2f} per trade "
+                     f"(f*/2 = {half:.4f}, capped at the {fixed:.1%} "
+                     "policy cap) instead of "
+                     f"Rs {capital * fixed:,.2f}")}
+
+
+def _adx_series(bars, window=14):
+    """ADX(14) aligned with ``bars`` (None until enough data), or all
+    None when indicators.py is unavailable / the computation fails.
+    Computed causally from the bars given, so the value at index ``i``
+    uses only bars up to ``i`` (no lookahead). For intraday replays the
+    bars are concatenated 5-min bars across sessions, so this is a
+    regime proxy, not a session-local ADX — see ``adx14_source`` in the
+    per-symbol result."""
+    n = len(bars or [])
+    if _indicators is None or n == 0:
+        return [None] * n
+    try:
+        series = _indicators.adx(bars, window)
+        if isinstance(series, list) and len(series) == n:
+            return series
+    except Exception:
+        pass
+    return [None] * n
+
+
+def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None,
+                    expectancy=None):
     """Replay one strategy over one symbol's bars. Returns a metrics dict.
 
-    Single position at a time; sizing from risk.size_position (0.5% risk,
-    capped at 25% of equity); bracket stop/target exits checked on each
-    later bar's high/low; SELL signal exits at the close; intraday mode
-    squares off at the first bar at/after 15:15 IST.
+    Single position at a time; sizing from risk.sizing_for_strategy
+    (fixed-fractional 0.5% risk, capped at 25% of equity, unless a
+    measured ``expectancy`` dict {win_rate, avg_win, avg_loss} is passed,
+    in which case it sizes at half-Kelly — see risk.sizing_for_strategy);
+    bracket stop/target exits checked on each later bar's high/low; SELL
+    signal exits at the close; intraday mode squares off at the first bar
+    at/after 15:15 IST.
+
+    Intraday strategies may also SHORT: a SELL signal (or an ORB downside
+    break) with no open long opens a short, and a subsequent BUY signal,
+    stop-hit (high >= stop), target-hit (low <= target) or session
+    square-off covers it. Short P&L after costs flows into the same
+    totals (round_trips, expectancy, metrics, drawdown); the report adds
+    ``short_round_trips``. Delivery mode never shorts.
 
     The returned dict also carries the raw material for metrics.py:
     ``equity_curve`` (portfolio value per bar), ``round_trip_pnls``
@@ -375,10 +541,38 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
     ctx = dict(ctx or {})
     ctx.setdefault("symbol", symbol)
 
+    # ADX(14) regime gate supply (see module docstring): computed once,
+    # causally, from the full bar list given — for intraday replays this
+    # is a regime proxy over concatenated 5-min bars, because the
+    # per-session eval bars are too short for ADX. A caller-supplied
+    # ctx["adx14"] is kept only where this computation yields None.
+    adx_series = _adx_series(bars, 14)
+    adx_source = ("full_bar_list_regime_proxy" if intraday
+                  else "same_bar_list")
+    gate_bar_idx = set()
+
+    def _ctx_for_bar(i):
+        # Computed ADX wins when available; a caller-supplied adx14 is
+        # kept only where this computation yields None (first ~28 bars).
+        c = dict(ctx)
+        v = adx_series[i] if i < len(adx_series) else None
+        if v is not None:
+            c["adx14"] = round(float(v), 2)
+        return c
+
+    def _note_gate(sig, i):
+        if sig is not None and "ADX(14)" in str(sig.reason or ""):
+            gate_bar_idx.add(i)
+
     cash = START_CASH
     shares, avg_cost = 0, 0.0
     entry_stop, entry_target, entry_risk_rs = None, None, None
+    short_shares, short_avg_cost = 0, 0.0
+    short_stop, short_target, short_risk_rs = None, None, None
+    short_entry_sell_cost = 0.0
+    sizing_method = "fixed-fractional"
     trades, round_trips = [], []     # round_trips: pnl_after_costs (Rs)
+    short_round_trips = 0
     risks = []                       # risk Rs per round trip (for expectancy in R)
     equity, peak, max_dd = [], START_CASH, 0.0
     total_costs = 0.0
@@ -399,6 +593,9 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
             eval_bars = session_bars
         else:
             eval_bars = bars[:i + 1]
+        # ctx for this bar: ADX(14) from the full bar list (regime proxy
+        # for intraday), so the strategy's ADX gate can actually fire.
+        ctx_eval = _ctx_for_bar(i)
 
         # --- exits first: stop / target / signal / square-off -------------
         exited_this_bar = False
@@ -426,7 +623,8 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
                                "reason": why})
                 shares = 0
             else:
-                sig = strat.evaluate(eval_bars, ctx)
+                sig = strat.evaluate(eval_bars, ctx_eval)
+                _note_gate(sig, i)
                 if sig.action == "SELL":
                     exited_this_bar = True
                     sell_cost = risk.indian_costs(shares * price,
@@ -441,16 +639,67 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
                                    "qty": shares, "price": round(price, 2),
                                    "reason": sig.reason})
                     shares = 0
+        elif short_shares:
+            # Short exits mirror the long ones: stop above the entry is
+            # hit by the bar's high, target below it by the bar's low;
+            # a BUY signal covers at the close; square-off covers at
+            # the bar's open.
+            exited, exit_price, why = False, None, ""
+            if intraday and _bar_hhmm(bar) and _bar_hhmm(bar) >= "15:15":
+                exited, exit_price, why = True, bar["open"], "square-off 15:15 IST"
+            elif short_stop is not None and bar["high"] >= short_stop:
+                exited, exit_price, why = True, short_stop, "stop-loss"
+            elif short_target is not None and bar["low"] <= short_target:
+                exited, exit_price, why = True, short_target, "target"
+            if exited:
+                exited_this_bar = True
+                cover_cost = risk.indian_costs(short_shares * exit_price,
+                                               side="buy", mode=mode)["total"]
+                total_costs += cover_cost
+                pnl = (short_avg_cost - exit_price) * short_shares
+                pnl_after = pnl - short_entry_sell_cost - cover_cost
+                round_trips.append(round(pnl_after, 2))
+                risks.append(short_risk_rs)
+                short_round_trips += 1
+                cash -= short_shares * exit_price + cover_cost
+                trades.append({"date": _bar_date(bar), "side": "COVER",
+                               "qty": short_shares,
+                               "price": round(exit_price, 2),
+                               "reason": why})
+                short_shares = 0
+            else:
+                sig = strat.evaluate(eval_bars, ctx_eval)
+                _note_gate(sig, i)
+                if sig.action == "BUY":
+                    exited_this_bar = True
+                    cover_cost = risk.indian_costs(short_shares * price,
+                                                   side="buy",
+                                                   mode=mode)["total"]
+                    total_costs += cover_cost
+                    pnl = (short_avg_cost - price) * short_shares
+                    pnl_after = pnl - short_entry_sell_cost - cover_cost
+                    round_trips.append(round(pnl_after, 2))
+                    risks.append(short_risk_rs)
+                    short_round_trips += 1
+                    cash -= short_shares * price + cover_cost
+                    trades.append({"date": _bar_date(bar), "side": "COVER",
+                                   "qty": short_shares,
+                                   "price": round(price, 2),
+                                   "reason": sig.reason})
+                    short_shares = 0
         # --- entries (never on the same bar as an exit) ----------------------
-        if not shares and not exited_this_bar and len(eval_bars) >= strat.min_bars:
-            sig = strat.evaluate(eval_bars, ctx)
+        if (not shares and not short_shares and not exited_this_bar
+                and len(eval_bars) >= strat.min_bars):
+            sig = strat.evaluate(eval_bars, ctx_eval)
+            _note_gate(sig, i)
             if sig.action == "BUY":
                 stop = sig.stop if sig.stop is not None else price * 0.92
                 if stop >= price:
                     skipped.append(f"{_bar_date(bar)}: stop {stop} >= entry {price}")
                 else:
                     equity_now = cash
-                    qty = risk.size_position(equity_now, 0.005, price, stop)
+                    qty, sizing_method = risk.sizing_for_strategy(
+                        equity_now, price, stop, expectancy)
                     cap_qty = int(0.25 * equity_now // price)
                     qty = min(qty, cap_qty)
                     if qty < 1:
@@ -466,18 +715,53 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
                             avg_cost, shares = price, qty
                             entry_stop = stop
                             entry_target = sig.target
-                            entry_risk_rs = round(0.005 * equity_now, 2)
+                            entry_risk_rs = (
+                                round(qty * (price - stop), 2)
+                                if sizing_method == "half-kelly"
+                                else round(0.005 * equity_now, 2))
                             cash -= qty * price + buy_cost
                             trades.append({"date": _bar_date(bar), "side": "BUY",
                                          "qty": qty, "price": round(price, 2),
                                          "reason": sig.reason,
                                          "buy_cost": round(buy_cost, 2)})
-        value = cash + shares * price
+            elif intraday:
+                # Short entry: a SELL signal, or an ORB downside break,
+                # with no open long. Delivery mode never shorts.
+                setup = _short_setup_from_signal(strategy_name, sig, price)
+                if setup is not None:
+                    stop = setup["stop"]
+                    equity_now = cash
+                    qty, sizing_method = risk.sizing_for_strategy(
+                        equity_now, price, stop, expectancy)
+                    cap_qty = int(0.25 * equity_now // price)
+                    qty = min(qty, cap_qty)
+                    if qty < 1:
+                        skipped.append(f"{_bar_date(bar)}: short qty 0 "
+                                       f"(stop too wide for 0.5% risk)")
+                    else:
+                        sell_cost = risk.indian_costs(qty * price,
+                                                      side="sell",
+                                                      mode=mode)["total"]
+                        total_costs += sell_cost
+                        short_avg_cost, short_shares = price, qty
+                        short_stop = stop
+                        short_target = setup["target"]
+                        short_risk_rs = (
+                            round(qty * (stop - price), 2)
+                            if sizing_method == "half-kelly"
+                            else round(0.005 * equity_now, 2))
+                        short_entry_sell_cost = sell_cost
+                        cash += qty * price - sell_cost
+                        trades.append({"date": _bar_date(bar), "side": "SHORT",
+                                     "qty": qty, "price": round(price, 2),
+                                     "reason": sig.reason,
+                                     "sell_cost": round(sell_cost, 2)})
+        value = cash + shares * price - short_shares * price
         equity.append(value)
         peak = max(peak, value)
         max_dd = max(max_dd, (peak - value) / peak if peak else 0.0)
 
-    final_value = cash + shares * bars[-1]["close"]
+    final_value = cash + shares * bars[-1]["close"] - short_shares * bars[-1]["close"]
     # Close any open position in the report at the last close (marked, not sold).
     bh_return = (bars[-1]["close"] / bars[0]["close"] - 1) * 100
     strat_return = (final_value / START_CASH - 1) * 100
@@ -501,6 +785,8 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
         "buy_hold_return_pct": round(bh_return, 2),
         "trades": len(trades),
         "round_trips": n_rt,
+        "short_round_trips": short_round_trips,
+        "sizing": sizing_method,
         "win_rate_pct": round(100 * wins / n_rt, 1) if n_rt else None,
         "max_drawdown_pct": round(max_dd * 100, 2),
         "expectancy_per_trade_rs": expectancy_rs,
@@ -509,7 +795,24 @@ def backtest_symbol(strategy_name, symbol, bars, ctx=None, mode=None):
         "final_value": round(final_value, 2),
         "open_position": {"shares": shares, "avg_cost": round(avg_cost, 2)}
                          if shares else None,
+        "open_short_position": ({"shares": short_shares,
+                                 "avg_cost": round(short_avg_cost, 2)}
+                                if short_shares else None),
         "skipped": skipped[:5],
+        # ADX regime-gate supply (see module docstring): ADX(14) computed
+        # causally from the full bar list given and passed as ctx["adx14"]
+        # to every evaluation. Intraday: a regime proxy over concatenated
+        # 5-min bars (per-session bars are too short for ADX). The first
+        # ~28 bars of a segment have no ADX, so the gate is skipped there.
+        "adx14_source": adx_source,
+        "adx14_final": (round(float(adx_series[-1]), 2)
+                        if adx_series and adx_series[-1] is not None else None),
+        "adx_gate_holds": len(gate_bar_idx),
+        "adx14_note": ("ADX(14) computed from the full bar list for the "
+                       "symbol and passed as ctx['adx14'] to every "
+                       "evaluation" + (" (regime proxy: concatenated 5-min "
+                       "bars across sessions, not session-local ADX)"
+                       if intraday else "")),
         # Raw material for metrics.py (not printed raw; summarised via metrics).
         "equity_curve": [round(v, 2) for v in equity],
         "round_trip_pnls": list(round_trips),
@@ -668,6 +971,11 @@ def backtest(strategy, symbols, window):
             [b["close"] for b in bars])
         m["nifty_return_pct"] = (round(nifty_return, 2)
                                  if nifty_return is not None else None)
+        # Informational only: what half-Kelly would size from this
+        # window's own measured expectancy. The replay above still used
+        # fixed-fractional sizing, so no number here changes.
+        m["kelly_suggestion"] = _kelly_suggestion(m["round_trip_pnls"],
+                                                  START_CASH)
         m["metrics"] = _segment_metrics(m, [b["close"] for b in bars])
         report["per_symbol"].append(m)
 
@@ -691,6 +999,7 @@ def backtest(strategy, symbols, window):
         "nifty_return_pct": (round(nifty_return, 2)
                              if nifty_return is not None else None),
         "round_trips": total_rt,
+        "short_round_trips": sum(m["short_round_trips"] for m in ok),
         "trades": sum(m["trades"] for m in ok),
         "expectancy_per_trade_rs": agg_expectancy,
         "max_drawdown_pct": agg_dd,
@@ -905,8 +1214,10 @@ def walkforward(strategy, symbols, days=270, is_days=WF_IS_DAYS,
     dd_beats, dd_total = 0, 0
     fold_oos_metrics, fold_oos_bh_metrics = [], []
     total_rt_oos = total_rt_is = 0
+    total_short_rt_oos = total_short_rt_is = 0
     for (s0, s1, s2) in fold_starts:
         fold = {"fold": len(report["folds"]) + 1, "per_symbol": []}
+        fold_sizing = {}
         if intraday:
             is_units, oos_units = wf_sessions[s0:s1], wf_sessions[s1:s2]
             fold["is_range"] = f"{is_units[0]} → {is_units[-1]}"
@@ -930,8 +1241,53 @@ def walkforward(strategy, symbols, days=270, is_days=WF_IS_DAYS,
                 oos_bars = bars[s1:s2]
             if len(is_bars) < 10 or len(oos_bars) < 5:
                 continue
+            # ADX gate: backtest_symbol computes ADX(14) from the bars
+            # of each segment it replays and passes it as ctx["adx14"],
+            # so the gate fires inside folds and the hold-out too. Note
+            # the ADX is segment-local here: the first ~28 bars of each
+            # IS / OOS / hold-out segment have no ADX yet and the gate
+            # is skipped there (never guessed).
             is_m = backtest_symbol(strategy, symbol, is_bars)
-            oos_m = backtest_symbol(strategy, symbol, oos_bars)
+            # Two-pass sizing: measure the IS expectancy for this
+            # strategy/symbol from the fold's in-sample round trips,
+            # then size this fold's OOS trades with it — half-Kelly
+            # when the IS edge is positive, fixed-fractional when the
+            # IS expectancy is missing or non-positive. Never guessed.
+            is_exp = _expectancy_stats(is_m["round_trip_pnls"])
+            oos_m = backtest_symbol(strategy, symbol, oos_bars,
+                                    expectancy=is_exp)
+            f_star = None
+            if is_exp is not None:
+                f_star = risk.kelly_fraction(is_exp["win_rate"],
+                                             is_exp["avg_win"],
+                                             is_exp["avg_loss"])
+            if is_exp is None:
+                sizing_reason = (
+                    "fixed-fractional: IS expectancy missing — no IS "
+                    "round trips with both wins and losses to measure "
+                    "from")
+            elif f_star is not None and f_star > 0:
+                sizing_reason = (
+                    f"half-kelly: IS f*={f_star:.4f} from "
+                    f"{is_exp['n_round_trips']} IS round trips "
+                    f"(win rate {is_exp['win_rate']:.2f}, avg win "
+                    f"Rs {is_exp['avg_win']:.2f}, avg loss "
+                    f"Rs {is_exp['avg_loss']:.2f})")
+            else:
+                sizing_reason = (
+                    "fixed-fractional: IS expectancy non-positive "
+                    f"(f*={f_star}) — no measured edge to size on")
+            fold_sizing[symbol] = {
+                "method": oos_m["sizing"],
+                "kelly_fraction": (round(f_star, 4)
+                                   if f_star is not None else None),
+                "is_win_rate": (is_exp or {}).get("win_rate"),
+                "is_avg_win_rs": (is_exp or {}).get("avg_win"),
+                "is_avg_loss_rs": (is_exp or {}).get("avg_loss"),
+                "is_round_trips": is_m["round_trips"],
+                "reason": sizing_reason}
+            total_short_rt_is += is_m["short_round_trips"]
+            total_short_rt_oos += oos_m["short_round_trips"]
             oos_closes = [b["close"] for b in oos_bars]
             bh_dd = _bh_drawdown(oos_closes)
             dd_total += 1
@@ -947,6 +1303,9 @@ def walkforward(strategy, symbols, days=270, is_days=WF_IS_DAYS,
                 "oos_expectancy_rs": oos_m["expectancy_per_trade_rs"],
                 "is_round_trips": is_m["round_trips"],
                 "oos_round_trips": oos_m["round_trips"],
+                "is_short_round_trips": is_m["short_round_trips"],
+                "oos_short_round_trips": oos_m["short_round_trips"],
+                "oos_sizing": oos_m["sizing"],
                 "oos_metrics": _segment_metrics(oos_m, oos_closes),
             })
         is_pnls_all.extend(fold_is_pnls)
@@ -967,6 +1326,13 @@ def walkforward(strategy, symbols, days=270, is_days=WF_IS_DAYS,
                                      for p in fold["per_symbol"])
         fold["oos_round_trips"] = sum(p["oos_round_trips"]
                                       for p in fold["per_symbol"])
+        fold["is_short_round_trips"] = sum(p["is_short_round_trips"]
+                                           for p in fold["per_symbol"])
+        fold["oos_short_round_trips"] = sum(p["oos_short_round_trips"]
+                                            for p in fold["per_symbol"])
+        # Two-pass sizing for this fold: per symbol, the method actually
+        # used on the OOS leg and the measured IS expectancy behind it.
+        fold["sizing"] = fold_sizing
         fold["tradeable"] = bool(is_exp is not None and is_exp > 0)
         fold["wfe"] = (round(oos_ret / is_ret, 3)
                        if is_ret and is_ret > 0 and oos_ret is not None
@@ -1001,6 +1367,8 @@ def walkforward(strategy, symbols, days=270, is_days=WF_IS_DAYS,
         "oos_expectancy_rs": oos_exp,
         "is_round_trips": total_rt_is,
         "oos_round_trips": total_rt_oos,
+        "is_short_round_trips": total_short_rt_is,
+        "oos_short_round_trips": total_short_rt_oos,
         "total_round_trips": total_rt_is + total_rt_oos,
         "drawdown_beats": f"{dd_beats}/{dd_total} OOS segments",
         "metrics": (_mean_metrics(fold_oos_metrics)
@@ -1142,12 +1510,25 @@ def _print_report(report):
         print(f"  strategy return: {m['strategy_return_pct']:+.2f}%  |  "
               f"buy-and-hold: {m['buy_hold_return_pct']:+.2f}%  |  "
               f"Nifty 50: {m['nifty_return_pct'] if m['nifty_return_pct'] is not None else 'n/a'}%")
-        print(f"  trades: {m['trades']} ({m['round_trips']} round trips)  |  "
+        n_short = m.get("short_round_trips") or 0
+        short_txt = f", of which {n_short} short" if n_short else ""
+        print(f"  trades: {m['trades']} ({m['round_trips']} round trips"
+              f"{short_txt})  |  "
               f"win rate: {m['win_rate_pct']}%")
         print(f"  max drawdown: strategy {m['max_drawdown_pct']:.2f}%  |  "
               f"buy-and-hold {m['buy_hold_max_drawdown_pct']:.2f}%")
         print(f"  expectancy/trade after costs: Rs {m['expectancy_per_trade_rs']} "
               f"({m['expectancy_r']}R)  |  final value on Rs 1,00,000: Rs {m['final_value']:,.2f}")
+        ks = m.get("kelly_suggestion") or {}
+        if ks.get("available"):
+            print(f"  kelly suggestion (informational only — this replay sized "
+                  f"fixed-fractionally): f*={ks['kelly_fraction']}, half-Kelly "
+                  f"would risk Rs {ks['half_kelly_risk_rs']:,.2f}/trade vs "
+                  f"fixed Rs {ks['fixed_fractional_risk_rs']:,.2f}/trade")
+        elif ks:
+            print(f"  kelly suggestion (informational only): {ks.get('reason')}")
+        if m.get("open_short_position"):
+            print(f"  open short position at end (marked, not covered): {m['open_short_position']}")
         if m.get("metrics"):
             _print_metrics_line("strategy", m["metrics"]["strategy"])
             _print_metrics_line("buy-and-hold", m["metrics"]["buy_hold"])
@@ -1207,6 +1588,10 @@ def _print_walkforward_report(report):
               f"({fold['is_round_trips']} RT) | OOS expectancy: Rs "
               f"{fold['oos_expectancy_rs']} ({fold['oos_round_trips']} RT) | "
               f"tradeable in IS: {'yes' if fold['tradeable'] else 'no'}")
+        print(f"  short round trips: IS {fold.get('is_short_round_trips', 0)} | "
+              f"OOS {fold.get('oos_short_round_trips', 0)}")
+        for sym, s in (fold.get("sizing") or {}).items():
+            print(f"  sizing {sym}: {s['method']} — {s['reason']}")
         _print_metrics_line("  OOS strategy (mean across symbols)",
                             fold["oos_metrics"])
         _print_metrics_line("  OOS buy-and-hold (mean across symbols)",
@@ -1219,8 +1604,10 @@ def _print_walkforward_report(report):
           f"{f'{mean_is:+.2f}%' if mean_is is not None else 'n/a'} | mean OOS return "
           f"{f'{mean_oos:+.2f}%' if mean_oos is not None else 'n/a'} | "
           f"OOS expectancy Rs {a.get('oos_expectancy_rs')} "
-          f"({a.get('oos_round_trips')} RT) | IS expectancy Rs "
-          f"{a.get('is_expectancy_rs')} ({a.get('is_round_trips')} RT)")
+          f"({a.get('oos_round_trips')} RT, of which "
+          f"{a.get('oos_short_round_trips', 0)} short) | IS expectancy Rs "
+          f"{a.get('is_expectancy_rs')} ({a.get('is_round_trips')} RT, of which "
+          f"{a.get('is_short_round_trips', 0)} short)")
     print(f"walk-forward efficiency: "
           f"{report['walkforward_efficiency'] if report['walkforward_efficiency'] is not None else 'n/a'} "
           f"({report['wfe_label']}) | drawdown beats: "

@@ -52,6 +52,8 @@ stop-loss exit on existing holdings). All orders go through
 ``tools.call_tool("place_paper_order", ...)`` — never a direct buy.
 
 Public contract (ARCHITECTURE.md s.1): ``run_goal(goal) -> RunReport``.
+``propose_plan(goal, ...)`` is the plan-only path the multi-agent
+graph's trader node uses: same evaluation + sizing, no trades placed.
 """
 
 import argparse
@@ -110,6 +112,52 @@ def _now():
     return datetime.now(_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+# --- short setups (intraday only) ---------------------------------------------
+#
+# strategies.py is not edited: an intraday SELL means "exit a long", and
+# the ORB downside break is reported as HOLD with the range in extra
+# ("downside ORB break below ... — short setup, not traded"). This helper
+# reads that signal as-is and derives the short bracket from it: a SELL
+# action with a stop above the entry and a target below it is used
+# directly; a breakdown reason uses the range's opposite end as the stop
+# (or_high) and a 1.5R target below the entry — the mirror of the long
+# ORB bracket. Value/delivery mode never returns a setup.
+
+_SHORT_BREAKDOWN_MARKERS = ("downside", "break below", "short setup",
+                            "below range", "below the range")
+
+
+def _short_setup(ev):
+    """{"stop", "target", "reason"} for an intraday short entry from the
+    strategy evaluation dict, or None when there is no short setup."""
+    if ev.get("price") is None:
+        return None
+    if (ev.get("strategy") or "") not in ("orb", "vwap_pullback"):
+        return None
+    price = float(ev["price"])
+    if ev.get("signal") == "SELL":
+        stop, target = ev.get("stop"), ev.get("target")
+        if (stop is not None and target is not None
+                and float(stop) > price and float(target) < price):
+            return {"stop": float(stop), "target": float(target),
+                    "reason": ev.get("signal_reason") or "SELL signal"}
+        return None
+    reason = str(ev.get("signal_reason") or "")
+    if not any(m in reason.lower() for m in _SHORT_BREAKDOWN_MARKERS):
+        return None
+    extra = ev.get("extra") or {}
+    or_high, or_low = extra.get("or_high"), extra.get("or_low")
+    if or_high is None or or_low is None:
+        return None
+    stop = float(or_high)
+    if stop <= price:
+        return None
+    risk_dist = stop - price
+    return {"stop": round(stop, 2),
+            "target": round(price - 1.5 * risk_dist, 2),
+            "reason": reason}
+
+
 # ---------------------------------------------------------------------------
 # Reasoner interface (rule-based today; an LLM plugs in here later)
 # ---------------------------------------------------------------------------
@@ -117,9 +165,11 @@ def _now():
 class Reasoner:
     """Interface for the reasoning step. ``reason(ctx)`` returns a dict
     with at least ``trace`` (list of human-readable reasoning lines),
-    ``decision`` ("BUY" | "SELL" | "HOLD") and ``rationale`` (one line).
-    Any future LLM reasoner must return the same shape so the loop,
-    the tools and the stopping conditions need no change."""
+    ``decision`` ("BUY" | "SELL" | "SHORT" | "HOLD") and ``rationale``
+    (one line). "SHORT" is an intraday short entry (planner only; the
+    live loop never shorts in value mode). Any future LLM reasoner must
+    return the same shape so the loop, the tools and the stopping
+    conditions need no change."""
 
     def reason(self, ctx):
         raise NotImplementedError
@@ -132,7 +182,9 @@ class RuleBasedReasoner(Reasoner):
       1. an exit (stop-loss / square-off) always wins — protect capital;
       2. a BUY signal is refused when the critique flagged a known past
          error, or when the risk check blocks it;
-      3. otherwise the strategy signal stands (BUY / SELL / HOLD).
+      3. a SHORT setup (intraday only) is refused on the same grounds —
+         critique match or a blocked risk check — and otherwise stands;
+      4. otherwise the strategy signal stands (BUY / SELL / HOLD).
     The trace states regime, setup, signal, risk and lesson check so the
     decision is auditable from the journal alone.
     """
@@ -146,6 +198,12 @@ class RuleBasedReasoner(Reasoner):
         trace.append(
             f"setup: {ctx.get('strategy', '?')} -> signal "
             f"{ctx.get('signal', 'HOLD')} ({ctx.get('signal_reason', '')})")
+        short_setup = ctx.get("short_setup") or {}
+        if short_setup:
+            trace.append(
+                f"short setup: stop {short_setup.get('stop')} target "
+                f"{short_setup.get('target')} "
+                f"({short_setup.get('reason', '')})")
         lessons = ctx.get("lessons") or []
         trace.append(
             f"lesson check: {len(lessons)} applicable lesson(s) recalled"
@@ -155,13 +213,25 @@ class RuleBasedReasoner(Reasoner):
         risk_info = ctx.get("risk") or {}
         if risk_info:
             trace.append(
-                f"risk: qty {risk_info.get('qty', 0)}, limits "
+                f"risk: qty {risk_info.get('qty', 0)}, sizing "
+                f"{risk_info.get('sizing', 'fixed-fractional')}, limits "
                 f"{'ok' if (risk_info.get('limits') or {}).get('ok') else 'BLOCKED'}"
                 + (f" ({(risk_info.get('limits') or {}).get('reason')})"
                    if not (risk_info.get('limits') or {}).get("ok") else ""))
         if ctx.get("exit_reason"):
             decision = "SELL"
             rationale = f"exit first: {ctx['exit_reason']}"
+        elif short_setup and ctx.get("critique_flags"):
+            decision = "HOLD"
+            rationale = ("SHORT signal revised to HOLD: critique matched a "
+                         "known past error — do not repeat it unchanged")
+        elif short_setup and risk_info and not (risk_info.get("allowed")):
+            decision = "HOLD"
+            rationale = ("SHORT signal held: risk check blocked it "
+                         f"({(risk_info.get('limits') or {}).get('reason', 'no size')})")
+        elif short_setup:
+            decision = "SHORT"
+            rationale = f"short setup: {short_setup.get('reason', '')}"
         elif ctx.get("signal") == "BUY" and ctx.get("critique_flags"):
             decision = "HOLD"
             rationale = ("BUY signal revised to HOLD: critique matched a "
@@ -427,6 +497,10 @@ class _Planner:
                 else:
                     ev["signal_reason"] = (f"orb: {sig.reason}; "
                                            f"vwap_pullback: {sig2.reason}")
+                    # sig is still the orb signal here; keep its extra
+                    # (or_high/or_low) so a downside ORB break stays
+                    # detectable as a short setup.
+                    ev["extra"] = sig.extra or {}
             if sig.action != "HOLD":
                 ev["strategy"] = ("orb" if ev["strategy"] == "orb+vwap_pullback"
                                   else ev["strategy"])
@@ -435,8 +509,10 @@ class _Planner:
                 ev["stop"] = sig.stop
                 ev["target"] = sig.target
                 ev["confidence"] = sig.confidence
+                ev["extra"] = sig.extra or {}
             elif not ev["signal_reason"].startswith("orb:"):
                 ev["signal_reason"] = sig.reason
+                ev["extra"] = sig.extra or {}
             return ev
 
         # value mode: Graham screen + margin of safety (delivery)
@@ -486,6 +562,213 @@ class _Planner:
         ev["margin_of_safety"] = (sig.extra or {}).get("margin_of_safety")
         return ev
 
+    def _measured_expectancy(self, strategy_name, symbol):
+        """Measured {win_rate, avg_win, avg_loss} for (strategy, symbol)
+        from the strategies table backtest_json, or None when nothing
+        usable is stored. Only real round-trip P&Ls are used — the plain
+        report's per-symbol ``round_trip_pnls`` (the combined stored
+        shape keeps the plain report under "plain"). Nothing is guessed:
+        no stored round trips, no one-sided sample, or no row at all
+        means None, and the caller then sizes fixed-fractionally."""
+        try:
+            conn = db.init_db(self.db_path)
+            try:
+                row = conn.execute(
+                    "SELECT backtest_json FROM strategies WHERE name = ?",
+                    (strategy_name,)).fetchone()
+            finally:
+                conn.close()
+        except Exception:
+            return None
+        if not row or not row[0]:
+            return None
+        try:
+            stored = json.loads(row[0])
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(stored, dict):
+            return None
+        plain = stored.get("plain")
+        report = plain if isinstance(plain, dict) else stored
+        pnls = None
+        for entry in (report.get("per_symbol") or []):
+            if isinstance(entry, dict) and entry.get("symbol") == symbol:
+                pnls = entry.get("round_trip_pnls")
+                break
+        if not pnls:
+            return None
+        wins = [p for p in pnls if p > 0]
+        losses = [-p for p in pnls if p <= 0]
+        if not wins or not losses:
+            return None
+        return {"win_rate": len(wins) / len(pnls),
+                "avg_win": sum(wins) / len(wins),
+                "avg_loss": sum(losses) / len(losses)}
+
+    def _exit_reason(self, ev):
+        """Exit check for one evaluated symbol (exit first — protect
+        capital). Returns (exit_reason, exit_is_short, held, short_held):
+        ``held`` is the open long (or None), ``short_held`` the open
+        short (or None). The same check the planner loop uses before
+        deciding, factored out so propose_plan() can offer exits without
+        placing them."""
+        symbol = ev["symbol"]
+        exit_reason = ""
+        exit_is_short = False
+        held = (self.portfolio_state.get("holdings") or {}).get(symbol)
+        short_held = (self.portfolio_state.get("short_positions") or {}).get(symbol)
+        if ev["price"] is not None:
+            if held:
+                if self.mode == "value" and ev["price"] <= held["avg_cost"] * (1 - VALUE_STOP_FRACTION):
+                    exit_reason = (f"stop-loss: price Rs {ev['price']:.2f} is 8%+ "
+                                   f"below avg cost Rs {held['avg_cost']:.2f}")
+                elif self.mode == "intraday" and risk is not None and risk.is_square_off_time():
+                    exit_reason = "square-off 15:15 IST — flat only"
+            if not exit_reason and short_held and self.mode == "intraday":
+                for row in [t for t in (self.portfolio_state.get("open_shorts") or [])
+                            if t.get("symbol") == symbol]:
+                    stop, target = row.get("stop"), row.get("target")
+                    if stop is not None and ev["price"] >= float(stop):
+                        exit_reason = (f"short stop-loss: price Rs {ev['price']:.2f} "
+                                       f"at/above short stop Rs {float(stop):.2f}")
+                        exit_is_short = True
+                        break
+                    if target is not None and ev["price"] <= float(target):
+                        exit_reason = (f"short target hit: price Rs {ev['price']:.2f} "
+                                       f"at/below short target Rs {float(target):.2f}")
+                        exit_is_short = True
+                        break
+                if not exit_reason and risk is not None and risk.is_square_off_time():
+                    exit_reason = "square-off 15:15 IST — flat only"
+                    exit_is_short = True
+        return exit_reason, exit_is_short, held, short_held
+
+    def _risk_check(self, symbol, ev, short_setup):
+        """Read-only risk check for a BUY or a SHORT entry (no state
+        change). Returns the check_risk tool result dict, or
+        {"allowed": False, ...} when there is no entry to check or the
+        call failed. When the strategy has a measured expectancy stored
+        in the strategies table backtest_json, it is passed through so
+        the check sizes at half-Kelly; otherwise sizing stays
+        fixed-fractional. Expectancy is never invented. Factored out of
+        _symbol_cycle so propose_plan() reuses the same sizing."""
+        risk_info = {}
+        risk_entry_stop = None
+        if ev["signal"] == "BUY" and ev["price"] is not None and ev["stop"]:
+            risk_entry_stop = (float(ev["price"]), float(ev["stop"]))
+        elif short_setup and ev["price"] is not None:
+            risk_entry_stop = (float(ev["price"]),
+                               float(short_setup["stop"]))
+        if risk_entry_stop is None:
+            return risk_info
+        expectancy = self._measured_expectancy(ev["strategy"], symbol)
+        extra = {}
+        if expectancy is not None:
+            extra = {"win_rate": expectancy["win_rate"],
+                     "avg_win": expectancy["avg_win"],
+                     "avg_loss": expectancy["avg_loss"]}
+        res = self._call(
+            "check_risk", symbol, symbol=symbol,
+            capital=float(self.portfolio_state.get("cash") or 0.0),
+            entry=risk_entry_stop[0], stop=risk_entry_stop[1],
+            day_pnl=float(self.portfolio_state.get("day_pnl") or 0.0),
+            trades_today=int(self.portfolio.trades_today()),
+            consecutive_losses=0, mode=self.mode, risk_per_trade=0.005,
+            **extra)
+        if res.ok:
+            return res.data or {}
+        return {"allowed": False,
+                "limits": {"ok": False, "reason": res.error},
+                "qty": 0}
+
+    def _entry_proposal(self, ev, side, entry, stop, target, reason,
+                        risk_info):
+        """One sized entry proposal, or None when it cannot be sized or
+        its target is below the 1.5R minimum (the risk.bracket rule —
+        such a setup is rejected, not traded)."""
+        qty = int((risk_info or {}).get("qty") or 0)
+        if qty <= 0 or not (risk_info or {}).get("allowed"):
+            return None
+        risk_dist = abs(entry - stop)
+        if risk_dist <= 0:
+            return None
+        if target is not None:
+            if abs(target - entry) / risk_dist < 1.5:
+                return None
+        return {"symbol": ev["symbol"], "side": side, "qty": qty,
+                "entry": round(entry, 2), "stop": round(stop, 2),
+                "target": round(target, 2) if target is not None else None,
+                "strategy": ev["strategy"], "reason": reason,
+                "confidence": float(ev.get("confidence") or 0.0),
+                "sizing": (risk_info or {}).get("sizing",
+                                                "fixed-fractional"),
+                "kind": "entry"}
+
+    def _propose_symbol(self, symbol, debate=None):
+        """Evaluate one symbol and return (proposal, evaluated_note).
+
+        ``proposal`` is {symbol, side, qty, entry, stop, target,
+        strategy, reason, confidence, sizing, kind} or None when there
+        is no actionable trade; the note records what was evaluated and
+        why nothing was proposed. NOTHING is placed here — the executor
+        places only proposals the portfolio manager approved. Exits
+        (stop-loss / square-off / short stop / short target) are
+        proposed first, exactly as the planner loop acts on them.
+        A proposal whose direction contradicts the debate winner is
+        flagged and its confidence halved — the portfolio manager still
+        makes the final call."""
+        ev = self._evaluate_symbol(symbol)
+        note = {"symbol": symbol, "strategy": ev.get("strategy", ""),
+                "signal": ev.get("signal", "HOLD"),
+                "reason": ev.get("signal_reason", ""),
+                "price": ev.get("price")}
+        if ev.get("price") is None:
+            note["reason"] = f"no proposal: {ev.get('signal_reason')}"
+            return None, note
+        short_setup = (_short_setup(ev) if self.mode == "intraday" else None)
+        exit_reason, exit_is_short, held, short_held = self._exit_reason(ev)
+        if exit_reason and (held or short_held):
+            qty = int((short_held if exit_is_short else held)["shares"])
+            return {"symbol": symbol,
+                    "side": "COVER" if exit_is_short else "SELL",
+                    "qty": qty, "entry": float(ev["price"]),
+                    "stop": None, "target": None,
+                    "strategy": ev["strategy"], "reason": exit_reason,
+                    "confidence": 1.0, "sizing": "exit",
+                    "kind": "exit"}, note
+        risk_info = self._risk_check(symbol, ev, short_setup)
+        proposal = None
+        if ev.get("signal") == "BUY" and ev["stop"]:
+            proposal = self._entry_proposal(
+                ev, "BUY", float(ev["price"]), float(ev["stop"]),
+                float(ev["target"]) if ev.get("target") else None,
+                ev.get("signal_reason", ""), risk_info)
+        elif short_setup:
+            proposal = self._entry_proposal(
+                ev, "SHORT", float(ev["price"]),
+                float(short_setup["stop"]), float(short_setup["target"]),
+                short_setup["reason"], risk_info)
+        if proposal is None:
+            blocked = (risk_info and not risk_info.get("allowed")
+                       and (risk_info.get("limits") or {}).get("reason"))
+            note["reason"] = (f"no proposal: {ev.get('signal_reason')}"
+                              + (f"; risk blocked: {blocked}"
+                                 if blocked else ""))
+            return None, note
+        if isinstance(debate, dict):
+            winner = str(debate.get("winner") or "").lower()
+            contradicts = ((proposal["side"] == "BUY" and winner == "bear")
+                           or (proposal["side"] == "SHORT"
+                               and winner == "bull"))
+            if contradicts:
+                proposal["confidence"] = round(
+                    proposal["confidence"] * 0.5, 3)
+                proposal["reason"] += (
+                    f" [debate winner is {winner} — direction contradicts "
+                    "the debate]")
+                proposal["debate_flag"] = f"contradicts {winner} debate win"
+        return proposal, note
+
     def _symbol_cycle(self, symbol, step_no):
         """One full Perceive -> Plan -> Act -> Observe cycle for a symbol."""
         step = {"n": step_no, "subtask": f"symbol_cycle:{symbol}",
@@ -519,20 +802,24 @@ class _Planner:
         if ev.get("bars"):
             step["perceive"] += f" ({ev['bars']} bars)"
 
-        # Exit check first: stop-loss on a holding / intraday square-off.
-        exit_reason = ""
-        held = (self.portfolio_state.get("holdings") or {}).get(symbol)
-        if held and ev["price"] is not None:
-            if self.mode == "value" and ev["price"] <= held["avg_cost"] * (1 - VALUE_STOP_FRACTION):
-                exit_reason = (f"stop-loss: price Rs {ev['price']:.2f} is 8%+ "
-                               f"below avg cost Rs {held['avg_cost']:.2f}")
-            elif self.mode == "intraday" and risk is not None and risk.is_square_off_time():
-                exit_reason = "square-off 15:15 IST — flat only"
+        # Intraday short setup from the strategy signal as-is (None in
+        # value mode, and None when the signal carries no short setup).
+        short_setup = (_short_setup(ev) if self.mode == "intraday" else None)
+
+        # Exit check first: stop-loss on a holding / intraday square-off,
+        # and the same exit-first rule for an open short (stop-loss when
+        # the price reaches the short's stop, target when it reaches the
+        # short's target, 15:15 square-off).
+        exit_reason, exit_is_short, held, short_held = self._exit_reason(ev)
 
         # 4. critique: pre-execution check against the mistake log.
         setup = ev["strategy"]
-        action_text = (f"{ev['signal']} {symbol} via {setup}: "
-                       f"{ev['signal_reason']}")
+        if short_setup:
+            action_text = (f"SHORT {symbol} via {setup}: "
+                           f"{short_setup['reason']}")
+        else:
+            action_text = (f"{ev['signal']} {symbol} via {setup}: "
+                           f"{ev['signal_reason']}")
         flags = []
         try:
             flags = learning.critique_plan(symbol, setup, action_text) or []
@@ -546,28 +833,15 @@ class _Planner:
                             for f in flags)
                 if flags else "no known-error match")
 
-        # Risk check for a BUY (read-only; no state change).
-        risk_info = {}
-        if ev["signal"] == "BUY" and ev["price"] is not None and ev["stop"]:
-            res = self._call(
-                "check_risk", symbol, symbol=symbol,
-                capital=float(self.portfolio_state.get("cash") or 0.0),
-                entry=float(ev["price"]), stop=float(ev["stop"]),
-                day_pnl=float(self.portfolio_state.get("day_pnl") or 0.0),
-                trades_today=int(self.portfolio.trades_today()),
-                consecutive_losses=0, mode=self.mode, risk_per_trade=0.005)
-            if res.ok:
-                risk_info = res.data or {}
-            else:
-                risk_info = {"allowed": False,
-                             "limits": {"ok": False, "reason": res.error},
-                             "qty": 0}
+        # Risk check for a BUY or a SHORT (read-only; no state change).
+        risk_info = self._risk_check(symbol, ev, short_setup)
 
         ctx = {"symbol": symbol, "strategy": setup, "signal": ev["signal"],
                "signal_reason": ev["signal_reason"], "regime": ev["regime"],
                "trend": ev["trend"], "adx14": ev["adx14"],
                "lessons": lessons, "critique_flags": flags,
-               "risk": risk_info, "exit_reason": exit_reason}
+               "risk": risk_info, "exit_reason": exit_reason,
+               "short_setup": short_setup, "exit_is_short": exit_is_short}
         reasoned = self.reasoner.reason(ctx)
         step["reason"] = list(reasoned["trace"])
         # Every step's trace records which reasoner made the decision.
@@ -600,6 +874,84 @@ class _Planner:
                 journal.log_fill(symbol, step["outcome"])
             else:
                 step["outcome"] = f"sell failed: {res.error or (res.data or {}).get('reason')}"
+                journal.log_rejection(symbol, step["outcome"])
+        elif decision == "SELL" and short_held and exit_is_short:
+            # Exit-first on an open short: stop-loss / target / square-off.
+            res = self._call("place_paper_order", symbol, symbol=symbol,
+                             side="COVER", qty=int(short_held["shares"]),
+                             price=float(ev["price"]), strategy=setup,
+                             reason=exit_reason or ev["signal_reason"],
+                             mode=self.mode)
+            step["action"] = (f"place_paper_order COVER {short_held['shares']} "
+                              f"{symbol} @ Rs {ev['price']:.2f}")
+            step["observation"] = json.dumps(res.data or {"error": res.error},
+                                            default=str)
+            if res.ok and (res.data or {}).get("ok"):
+                step["outcome"] = (f"covered {short_held['shares']} {symbol} — "
+                                   f"realised Rs {(res.data or {}).get('pnl_after_costs')}")
+                self.trades.append({"symbol": symbol, "side": "COVER",
+                                    "qty": short_held["shares"], "price": ev["price"],
+                                    "reason": exit_reason or ev["signal_reason"]})
+                journal.log_fill(symbol, step["outcome"])
+            else:
+                step["outcome"] = f"cover failed: {res.error or (res.data or {}).get('reason')}"
+                journal.log_rejection(symbol, step["outcome"])
+        elif decision == "SHORT":
+            qty = int((risk_info or {}).get("qty") or 0)
+            if qty <= 0:
+                step["action"] = "none (no size)"
+                step["observation"] = "risk check gave qty 0 or blocked the short"
+                step["outcome"] = "rejected: no size / risk blocked"
+                journal.log_rejection(
+                    symbol,
+                    f"SHORT {symbol} rejected: {(risk_info.get('limits') or {}).get('reason', 'qty 0')}")
+            else:
+                res = self._call(
+                    "place_paper_order", symbol, symbol=symbol, side="SHORT",
+                    qty=qty, price=float(ev["price"]),
+                    stop=float(short_setup["stop"]),
+                    target=float(short_setup["target"]),
+                    strategy=setup, reason=short_setup["reason"], mode=self.mode)
+                step["action"] = (f"place_paper_order SHORT {qty} {symbol} @ "
+                                  f"Rs {ev['price']:.2f} stop {short_setup['stop']} "
+                                  f"target {short_setup['target']}")
+                step["observation"] = json.dumps(
+                    res.data or {"error": res.error}, default=str)
+                if res.ok and (res.data or {}).get("ok"):
+                    step["outcome"] = (f"shorted {qty} {symbol} @ "
+                                       f"Rs {ev['price']:.2f}")
+                    self.trades.append({"symbol": symbol, "side": "SHORT",
+                                        "qty": qty, "price": ev["price"],
+                                        "strategy": setup,
+                                        "reason": short_setup["reason"]})
+                    journal.log_fill(symbol, step["outcome"])
+                else:
+                    step["outcome"] = (f"short failed: "
+                                       f"{res.error or (res.data or {}).get('reason')}")
+                    journal.log_rejection(symbol, step["outcome"])
+        elif decision == "BUY" and short_held and not held:
+            # A BUY signal while short (and not long) covers the short,
+            # mirroring the backtest — it does not open a second,
+            # opposite position in the same symbol.
+            res = self._call("place_paper_order", symbol, symbol=symbol,
+                             side="COVER", qty=int(short_held["shares"]),
+                             price=float(ev["price"]), strategy=setup,
+                             reason=(f"BUY signal covers short: "
+                                     f"{ev['signal_reason']}"),
+                             mode=self.mode)
+            step["action"] = (f"place_paper_order COVER {short_held['shares']} "
+                              f"{symbol} @ Rs {ev['price']:.2f} (BUY signal)")
+            step["observation"] = json.dumps(res.data or {"error": res.error},
+                                            default=str)
+            if res.ok and (res.data or {}).get("ok"):
+                step["outcome"] = (f"covered {short_held['shares']} {symbol} on BUY "
+                                   f"signal — realised Rs {(res.data or {}).get('pnl_after_costs')}")
+                self.trades.append({"symbol": symbol, "side": "COVER",
+                                    "qty": short_held["shares"], "price": ev["price"],
+                                    "reason": f"BUY signal covers short: {ev['signal_reason']}"})
+                journal.log_fill(symbol, step["outcome"])
+            else:
+                step["outcome"] = f"cover failed: {res.error or (res.data or {}).get('reason')}"
                 journal.log_rejection(symbol, step["outcome"])
         elif decision == "BUY":
             qty = int((risk_info or {}).get("qty") or 0)
@@ -822,6 +1174,67 @@ def run_goal(goal, budget_seconds=None, max_steps=None, reasoner=None,
         elif planner.stop_reason:
             status = "stopped"
     return planner._finish(status)
+
+
+def propose_plan(goal, reasoner_name=None, db_path=None, debate=None):
+    """Plan-only path for the multi-agent graph's trader node.
+
+    Evaluates the registered strategies on fresh bars for the run's
+    symbols/mode — the same ``_evaluate_symbol`` + ``_risk_check`` the
+    planner loop uses, with the same half-Kelly / fixed-fractional
+    sizing from measured expectancy — and returns a PROPOSED trade plan
+    WITHOUT placing any trade, opening a run row, or writing an
+    episode: no state changes, only reads plus one journal review note.
+    The executor places only proposals the portfolio manager approved.
+
+    ``debate`` is the debate node's verdict dict (optional); a proposal
+    whose direction contradicts the debate winner is flagged and its
+    confidence halved. Returns {"goal", "mode", "symbols", "proposals",
+    "evaluated", "capital", "reasoner"}; "proposals" is a list of
+    {symbol, side, qty, entry, stop, target, strategy, reason,
+    confidence, sizing, kind} and "evaluated" records every symbol
+    evaluated (including HOLDs, with the reason nothing was proposed).
+    """
+    goal_text, mode, symbols, budget, steps_cap = _parse_goal(goal)
+    if reasoner_name is None:
+        reasoner_name = os.environ.get("AGENT_REASONER", "rule")
+    if llm_reasoner is not None:
+        reasoner, resolved_name = llm_reasoner.select_reasoner(reasoner_name)
+        reasoner_name = resolved_name
+    else:
+        reasoner = RuleBasedReasoner()
+        reasoner_name = "rule-based"
+    planner = _Planner(goal_text, mode, symbols, budget, steps_cap,
+                       reasoner=reasoner, reasoner_name=reasoner_name,
+                       db_path=db_path)
+    # Perceive only (read-only): portfolio state for sizing / exits.
+    result = planner._call("get_portfolio")
+    if result.ok:
+        planner.portfolio_state = result.data or {}
+    proposals, evaluated = [], []
+    for symbol in symbols:
+        try:
+            proposal, note = planner._propose_symbol(symbol, debate=debate)
+        except Exception as exc:
+            evaluated.append({"symbol": symbol, "strategy": "",
+                              "signal": "HOLD",
+                              "reason": f"proposal failed: {exc}",
+                              "price": None})
+            continue
+        evaluated.append(note)
+        if proposal is not None:
+            proposals.append(proposal)
+    journal.log("review", "",
+                f"proposed plan ({mode}, reasoner: {reasoner_name}): "
+                f"{len(proposals)} proposal(s) for {', '.join(symbols)} — "
+                + (", ".join(
+                    f"{p['side']} {p['qty']} {p['symbol']} @ "
+                    f"Rs {p['entry']:.2f} via {p['strategy']}"
+                    for p in proposals) or "no actionable trade"))
+    return {"goal": goal_text, "mode": mode, "symbols": list(symbols),
+            "proposals": proposals, "evaluated": evaluated,
+            "capital": float(planner.portfolio_state.get("cash") or 0.0),
+            "reasoner": reasoner_name}
 
 
 def main(argv=None):

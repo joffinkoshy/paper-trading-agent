@@ -347,3 +347,128 @@ $ python3 agent.py report
 cash: Rs 100,000.00 | holdings: none | total value: Rs 100,000.00 | open trades: 0 | closed trades: 0
 Trade journal — last 7 day(s): Entries: 85 (signal=25, rejection=7, review=53)
 ```
+
+---
+
+## Multi-agent migration (LangGraph) — coordinator integration, 30 Dec 2026 ~00:15 IST
+Full verification log: RUN_LOG_MULTIAGENT.md (coordinator section I1–I7).
+- LangGraph 1.3.6 multi-agent graph (graph.py): supervisor, researcher, risk_agent (sole veto), executor, critic, memory_agent; MemorySaver checkpointer; interrupt_before executor = real HITL checkpoint.
+- `agent.py multi` without --confirm -> awaiting_confirmation, 0 trades; with --confirm -> run 19 pass, 0 trades (market closed), critic diagnosis + lessons written.
+- Critic (diagnosis.py + diagnoses table): vwap_pullback WF FAIL — hold-out net -0.29% (-0.05% gross), costs Rs 700.22 explain 80.5% of loss; regime match 1/3 symbols; ADX gate never applied (mismatch); verdict "no edge", OOS expectancy Rs -13.38/trade.
+- Short selling (portfolio/tools/planner/backtest): short 5 TCS @ 3000, cover @ 2950 -> cash Rs 100,219.29 exactly (drift 0.00); loss cover @ 3060 -> Rs 99,668.78 exactly. Orb WF (TCS, 60d): OOS expectancy Rs -43.18 (9 RT, 7 short), FAIL, DISABLED.
+- Half-Kelly wired two-pass: positive edge -> qty 8 half-kelly vs fixed 10; no measured edge -> fixed-fractional with reason. All real WF folds so far have non-positive IS expectancy, so no live fold has used half-Kelly yet.
+- Research status: WF verdict now gates 'active' (research.py _decide_status); plain FAIL/PROVISIONAL-negative never run WF.
+- Rule-based fallback proven end to end (no GEMINI_API_KEY, no Ollama). No live trade/veto observed yet (out-of-hours runs) — needs a market-hours run. Nothing pushed to GitHub.
+
+## v5 — TradingAgents-style layer + Strategy Designer (30 Dec 2026 ~00:35 IST, coordinator)
+
+Analysts (fundamentals/technical/market-structure/news-sentiment) + bull/bear
+debate + trader proposal + Portfolio Manager + Innovator, wired into the
+LangGraph multi run. Full outputs in RUN_LOG_INNOVATOR.md.
+- analyze TCS.NS: bear wins debate 17 vs 6; market structure: avg range
+  2.46%, rel volume 0.36x, ATR14 2.73%, PoC ~Rs 2494.
+- multi TCS.NS intraday: analysts -> debate (bear 16 vs 6) -> trader 0
+  proposals -> risk ok -> PM nothing to decide -> executor skipped, 0 trades.
+- innovate vwap_pullback (3 symbols, rounds 1): baseline WF FAIL OOS -Rs 0.83
+  / 36 RT; relvol variant +Rs 1.80 / 32 RT ACTIVE (WF verdict still FAIL,
+  hold-out unconfirmed); adx_gate/tight_stop/skip_ranging/target_2r all FAIL.
+- design --invent: 3 inventions, 0 kept (best vwap_vol_spike -Rs 28.90 / 46 RT).
+- Condition discovery: only relvol 1.0-1.5x supported (+Rs 16.68 / 46 RT).
+- Coordinator fix: diagnosis.py stale "backtest never supplies adx14" text
+  replaced with recorded gate-hold reporting. Caveat: ACTIVE != PASS.
+
+## Relvol validation (coordinator, 30 Dec 2026 ~00:45 IST) — FLUKE, edge dead
+
+Question: does the VWAP-pullback + relvol ≥1.5× edge (+₹1.80/trade OOS, 32 RT,
+3 symbols) hold on more symbols / longer windows? Answer: no.
+- 11 symbols intraday: relvol OOS −₹17.54 / 118 RT, hold-out −₹75.60 / 34 RT,
+  FAIL/DISABLED (coordinator re-ran fresh: identical numbers). Baseline
+  −₹19.71 / 138 RT. Condition discovery on 11 symbols: supported = none
+  (relvol 1.0–1.5× band −₹24.71 / 209 RT, was +₹16.68 on 3 symbols).
+- Thresholds (one process, same data): 1.25× −₹18.35/132, 1.5× −₹17.54/118,
+  1.75× −₹11.65/106 (least-bad, still negative), band 1.0–1.5× −₹29.02/87,
+  1.5×+ADX gate −₹17.54/118 (bit-identical — parent already applies the gate).
+  Gradient toward zero, not a cliff, not a plateau of edge.
+- Daily 730d: baseline clone −₹210.27 / 12 RT; relvol clone −₹225.47 / 5 RT;
+  hold-outs NOT confirmed (baseline −₹503.55/3 RT, 0% win; relvol 0 RT in
+  the whole hold-out). Free intraday history caps at 60 sessions — 5m/90d,
+  5m/60d, 15m/60d, 15m/90d timestamp ranges all HTTP 422.
+- PM verdict: never approve any relvol variant of vwap_pullback. Drop this line.
+- Full logs: RUN_LOG_RELVAL.md, RUN_LOG_RELVAL_W1.md, RUN_LOG_RELVAL_W2.md,
+  RUN_LOG_RELVAL_W3.md. Drivers kept: validate_relvol.py, validate_relvol_daily.py.
+  strategy_variants: 47 rows.
+- Open flag: stacked-variant rows (+₹45.33/6 RT etc.) exist in the table from
+  a multi-round mutate run that is not one of these three workstreams — small
+  samples, all DISABLED; provenance to be checked before any re-test.
+
+## TradingTeam-style orchestration — 30 Dec 2026 (full output in RUN_LOG_TRADINGTEAM.md)
+
+Meta agent + specialist pool (36 specialists) + financial IR + reflection
+agent, wired into graph.py (researcher -> meta -> analysts -> debate ->
+trader -> risk -> PM -> orchestrator -> checkpoint -> executor -> critic ->
+innovator -> memory -> reflection). New modules: pool.py, meta.py, ir.py,
+reflection.py; new tables specialists / ir_programs / reflections; new CLI:
+team / reflect / ir --show|--replay.
+
+- Pool seeded: 25 specialists at weight 0.5 (recorded FAILs), 11 neutral
+  at 1.0; no specialist holds 1.0 from a recorded PASS.
+- Built-in WF records backfilled into the strategies table
+  (persist_builtin_wf.py): orb FAIL (OOS -Rs 45.72/37 RT), vwap_pullback
+  FAIL (-Rs 0.83/36 RT), sma_rsi FAIL (-Rs 204.26/8 RT). This fixed the
+  gap where orb's FAIL lived only in run logs.
+- Team assembly: TCS ranging (ADX 17.7) -> analysts-only, 31 excluded;
+  RELIANCE trending (ADX 36.0) -> analysts-only for a different reason
+  (track record, not regime); value mode TCS -> trading team with
+  graham_value + bull/bear + Risk.
+- Full multi run (rule-based, no key): 10 steps, IR program 10 (11 steps,
+  status done, no contradiction), 0 trades, done.
+- IR replay: recorded-dispatch replay identical 11/11; live re-execution
+  differs only on flagged network/time/ranking sources. IR-veto path
+  verified in isolation: PM-approved BUY via vwap_pullback dropped,
+  ir_veto True (program 11).
+- Reflection id 4: keeping vwap_pullback_relvol ACTIVE scored wrong
+  (+Rs 1.80/32 RT -> -Rs 17.54/118 RT); weight 0.5 -> 0.6667. Its
+  proposal applied: IR evidence bar min_oos_round_trips 10 -> 20
+  (verified on a temp-DB fixture). Holdout-pass gate deferred (no
+  hold-out expectancy column in strategy_variants).
+- Integration fixes: pool seed weights now follow the documented rule
+  and re-seeding preserves reflection decisions; last_outcome vocabulary
+  settled to right/wrong.
+- Limitations: debate still runs when debaters are excluded (cosmetic);
+  no live trade/veto observed yet; one recorded reflection so far; IR
+  bar (20 RT) deliberately stricter than the innovator keep rule (10 RT).
+
+## Discovery phase — coordinator integration (30 Dec 2026 ~01:30–01:35 IST)
+
+Five workstreams merged; full per-workstream logs RUN_LOG_DISC_W1.md–W5.md,
+consolidated log RUN_LOG_DISCOVERY.md. CLI patches applied by the
+coordinator: `--reasoner groq` (run + multi), `hypothesise`, `statlearn`,
+`chart`. Integration fixes: pool.py seed_pool no longer re-activates
+explicitly-disabled specialists (verified on a temp DB copy — statlearn
+rows stay disabled with suited_regimes []); reflection.py early returns
+now carry the premise_reviews key. matplotlib 3.11.2 installed in .venv
+and added to requirements.txt (with scikit-learn 1.10.0).
+
+Coordinator re-verification (all exit 0, real outputs in
+RUN_LOG_DISCOVERY.md): `run --reasoner groq` with no key → rule-based
+fallback, run 24 pass, no API call; `hypothesise` → hypothesis 6
+(1103.4934v1) REFUTED, OOS −₹286.21/9 RT, 0/5 mutations kept;
+`statlearn.py --self-test` → 17 passed, 0 failed; `chart --symbols
+TCS.NS` → PNG rendered, computed description logged (journal 306);
+`reflection.py --premise-review vwap_pullback` → already_recorded
+(reflection 7); `agent.py reflect` → existing behaviour intact;
+`agent.py team` → analysts-only team, ranging regime; datasources probes
+→ 1h/730d 5,067 bars usable, 1m/60d 422 cap confirmed. Key-leak grep:
+no key value anywhere in the repo.
+
+Headline results: Groq plumbing verified via stubs (live call pending
+parent verification); hypotheses 3 and 6 refuted, 0 confirmed; statlearn
+logreg −₹343.49/25 RT FAIL, GB −₹146.34/26 RT FAIL (shuffle control
+matches — no signal learned); chart vision computed-not-seen, vision
+not connected; vwap_pullback premise review recorded (reflection 7).
+No edge found anywhere yet.
+
+## 2026-12-30 ~01:40 IST — live Groq fix (parent verification)
+- First live run with --reasoner groq failed: both models HTTP 403 (Cloudflare error 1010). Root cause found by reproducing the exact call: Python urllib's default User-Agent is blocked by Cloudflare on api.groq.com; the identical request via curl returned 200.
+- Fix: added "User-Agent": "paper-trading-agent/1.0" to both Groq call sites in llm_reasoner.py (GroqReasoner._call and llm_complete). No key anywhere in the repo; key read only from GROQ_API_KEY env.
+- Re-run after fix: run 26 pass — reasoner: groq, model openai/gpt-oss-120b, tokens prompt=737 completion=232 total=969, latency 0.94s. LLM trace: "Strategy signal = HOLD", "ADX indicates downtrend", decision HOLD. First real LLM-reasoned decision in the system.

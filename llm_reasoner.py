@@ -16,6 +16,11 @@ never spend money. The LLM is STRICTLY OPTIONAL:
 
 Backends (all stdlib-only, no new dependency):
 
+  * ``GroqReasoner`` — Groq's OpenAI-compatible chat-completions
+    endpoint (api.groq.com), default model ``openai/gpt-oss-120b`` with
+    ``openai/gpt-oss-20b`` as a one-time fallback. The API key comes
+    ONLY from the ``GROQ_API_KEY`` environment variable; it is never
+    hardcoded, never logged and never written anywhere.
   * ``GeminiReasoner`` — Google Gemini via REST
     (generativelanguage.googleapis.com), free-tier model
     ``gemini-2.0-flash``. The API key comes ONLY from the ``GEMINI_API_KEY``
@@ -26,19 +31,25 @@ Backends (all stdlib-only, no new dependency):
     LLM plumbing (prompt -> parse -> safety check -> trace) with no key
     and no server.
 
-``select_reasoner(preference)`` resolves "auto" | "rule" | "gemini" |
-"ollama" | "mock" (or the ``AGENT_REASONER`` env var) to
+``select_reasoner(preference)`` resolves "auto" | "rule" | "groq" |
+"gemini" | "ollama" | "mock" (or the ``AGENT_REASONER`` env var) to
 ``(reasoner, name)``. It never raises: when the requested backend is
 unavailable it returns ``RuleBasedReasoner`` with a name that says so
-(e.g. "rule-based (fallback: GEMINI_API_KEY not set — no API call made)").
+(e.g. "rule-based (fallback: GROQ_API_KEY not set — no API call made)").
+``auto`` prefers Groq when ``GROQ_API_KEY`` is set, else Gemini, else
+Ollama, else the rules.
 """
 
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
 GEMINI_MODEL = "gemini-2.0-flash"
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               f"{GEMINI_MODEL}:generateContent")
@@ -205,6 +216,100 @@ def _fallback_result(ctx, backend_name, why):
 # Backends
 # ---------------------------------------------------------------------------
 
+class GroqReasoner:
+    """Groq via its OpenAI-compatible chat-completions endpoint. Key from
+    ``GROQ_API_KEY`` only — never hardcoded, never logged, never written
+    to disk. Default model ``openai/gpt-oss-120b``; on an HTTP / model
+    error the call is retried ONCE with ``openai/gpt-oss-20b``, and only
+    if that also fails does the decision fall back to the rules. The
+    trace records the model used, the token usage from the response and
+    the call latency — never the key or the Authorization header."""
+
+    name = "groq"
+
+    def __init__(self, api_key=None, model=GROQ_MODEL,
+                 fallback_model=GROQ_FALLBACK_MODEL):
+        self.api_key = api_key or os.environ.get("GROQ_API_KEY")
+        if not self.api_key:
+            raise ValueError("GROQ_API_KEY is not set")
+        self.model = model
+        self.fallback_model = fallback_model
+        self.url = GROQ_URL
+
+    def _call(self, prompt, model):
+        """One chat-completions call. Returns (text, usage_dict, latency_s).
+        Raises on any HTTP / transport / payload error so the caller can
+        retry with the fallback model."""
+        body = json.dumps({
+            "model": model,
+            "messages": [
+                {"role": "system",
+                 "content": "You are the reasoning step of a paper-trading "
+                            "agent. Reply with strict JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "max_tokens": 512,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self.url, data=body,
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "paper-trading-agent/1.0",
+                     "Authorization": "Bearer " + self.api_key},
+            method="POST")
+        started = time.monotonic()
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        latency = time.monotonic() - started
+        choices = payload.get("choices") or []
+        if not choices:
+            raise ValueError("Groq returned no choices")
+        message = (choices[0].get("message") or {})
+        text = message.get("content") or ""
+        if not text:
+            raise ValueError("Groq returned an empty message")
+        usage = payload.get("usage") or {}
+        return text, usage, latency
+
+    def reason(self, ctx):
+        prompt = build_prompt(ctx)
+        attempts = []
+        try:
+            text, usage, latency = self._call(prompt, self.model)
+            model_used = self.model
+        except Exception as first_exc:  # HTTP / model error — one retry
+            attempts.append(f"{self.model}: {first_exc}")
+            try:
+                text, usage, latency = self._call(prompt, self.fallback_model)
+                model_used = self.fallback_model
+            except Exception as exc:  # both models failed — fall back
+                attempts.append(f"{self.fallback_model}: {exc}")
+                return _fallback_result(
+                    ctx, self.name,
+                    "Groq call failed on both models "
+                    f"({'; '.join(attempts)})")
+        result, _ = _safe_decision(_extract_json(text), ctx, self.name)
+        usage_lines = [
+            f"groq model {model_used}",
+            "groq tokens prompt={} completion={} total={}".format(
+                usage.get("prompt_tokens", "?"),
+                usage.get("completion_tokens", "?"),
+                usage.get("total_tokens", "?")),
+            f"groq latency {latency:.2f}s",
+        ]
+        if model_used != self.model:
+            usage_lines.insert(
+                1, f"groq fallback: {self.model} failed, retried with "
+                   f"{self.fallback_model}")
+        # Trace line 0 is "reasoner: groq" (from _safe_decision); the
+        # Groq call details go right after it.
+        trace = result.get("trace") or []
+        trace[1:1] = usage_lines
+        result["trace"] = trace
+        return result
+
+
 class GeminiReasoner:
     """Google Gemini (free tier) via REST. Key from ``GEMINI_API_KEY``
     only — never hardcoded, never logged, never written to disk."""
@@ -310,12 +415,81 @@ def ollama_reachable(base_url=OLLAMA_URL, timeout=2):
         return False
 
 
+def llm_complete(prompt, max_tokens=512, temperature=0.0):
+    """Free-text LLM completion for other modules (paper researcher,
+    reflection, ...). Uses the same backend preference as ``auto``:
+    Groq first when ``GROQ_API_KEY`` is set, else Gemini when
+    ``GEMINI_API_KEY`` is set, else a local Ollama server, else None.
+    Returns the raw text, or None on ANY failure (no key, no server,
+    HTTP error, malformed reply). Never raises, never logs secrets."""
+    if not prompt:
+        return None
+    try:
+        groq_key = os.environ.get("GROQ_API_KEY")
+        if groq_key:
+            body = json.dumps({
+                "model": GROQ_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                GROQ_URL, data=body,
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "paper-trading-agent/1.0",
+                         "Authorization": "Bearer " + groq_key},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            choices = payload.get("choices") or []
+            if not choices:
+                return None
+            text = ((choices[0].get("message") or {}).get("content") or "")
+            return text.strip() or None
+        gemini_key = os.environ.get("GEMINI_API_KEY")
+        if gemini_key:
+            body = json.dumps({
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": temperature,
+                                     "maxOutputTokens": max_tokens},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{GEMINI_MODEL}:generateContent?key=" + gemini_key,
+                data=body, headers={"Content-Type": "application/json"},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            candidates = payload.get("candidates") or []
+            if not candidates:
+                return None
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts)
+            return text.strip() or None
+        if ollama_reachable():
+            body = json.dumps({
+                "model": OLLAMA_MODEL, "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": temperature},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                OLLAMA_URL.rstrip("/") + "/api/generate", data=body,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            text = payload.get("response", "") or ""
+            return text.strip() or None
+        return None
+    except Exception:
+        return None
+
+
 def select_reasoner(preference=None):
     """Resolve a preference to ``(reasoner, name)``. Preference values:
-    "auto" | "rule" | "gemini" | "ollama" | "mock" (default "auto", or the
-    ``AGENT_REASONER`` env var). Never raises and never calls a paid API:
-    a requested backend that is unavailable falls back to the rule-based
-    reasoner, and the returned name says so plainly."""
+    "auto" | "rule" | "groq" | "gemini" | "ollama" | "mock" (default
+    "auto", or the ``AGENT_REASONER`` env var). Never raises and never
+    calls a paid API: a requested backend that is unavailable falls back
+    to the rule-based reasoner, and the returned name says so plainly."""
     try:
         pref = str(preference or os.environ.get("AGENT_REASONER")
                    or "auto").strip().lower()
@@ -323,6 +497,12 @@ def select_reasoner(preference=None):
             return _rule_reasoner(), "rule-based"
         if pref == "mock":
             return MockReasoner(), "mock"
+        if pref == "groq":
+            if os.environ.get("GROQ_API_KEY"):
+                return GroqReasoner(), "groq"
+            return (_rule_reasoner(),
+                    "rule-based (fallback: GROQ_API_KEY not set — "
+                    "no API call made)")
         if pref == "gemini":
             if os.environ.get("GEMINI_API_KEY"):
                 return GeminiReasoner(), "gemini"
@@ -335,10 +515,12 @@ def select_reasoner(preference=None):
             return (_rule_reasoner(),
                     "rule-based (fallback: Ollama not reachable at "
                     "http://localhost:11434 — no API call made)")
-        # "auto" (and anything unrecognised): Gemini if a key is set,
-        # else Ollama if it answers, else the rules — exactly as before.
+        # "auto" (and anything unrecognised): Groq if a key is set, else
+        # Gemini if a key is set, else Ollama if it answers, else rules.
         if pref != "auto":
             print(f"unknown reasoner {pref!r} — using rule-based")
+        if os.environ.get("GROQ_API_KEY"):
+            return GroqReasoner(), "groq"
         if os.environ.get("GEMINI_API_KEY"):
             return GeminiReasoner(), "gemini"
         if ollama_reachable():

@@ -165,9 +165,18 @@ def _h_screen_symbol(symbol):
 
 def _h_check_risk(symbol, capital, entry, stop, day_pnl=0.0,
                   trades_today=0, consecutive_losses=0, mode="intraday",
-                  now=None, risk_per_trade=0.005):
+                  now=None, risk_per_trade=0.005,
+                  win_rate=None, avg_win=None, avg_loss=None):
     import risk
-    qty = risk.size_position(capital, risk_per_trade, entry, stop)
+    # Half-Kelly sizing only when a MEASURED expectancy is supplied (all
+    # three of win_rate / avg_win / avg_loss); otherwise the existing
+    # fixed-fractional size. Nothing is guessed here.
+    expectancy = None
+    if win_rate is not None and avg_win is not None and avg_loss is not None:
+        expectancy = {"win_rate": win_rate, "avg_win": avg_win,
+                      "avg_loss": avg_loss}
+    qty, sizing = risk.sizing_for_strategy(
+        capital, entry, stop, expectancy, risk_per_trade=risk_per_trade)
     limits = risk.check_limits({
         "capital": capital, "day_pnl": day_pnl, "trades_today": trades_today,
         "consecutive_losses": consecutive_losses, "mode": mode, "now": now})
@@ -177,10 +186,24 @@ def _h_check_risk(symbol, capital, entry, stop, day_pnl=0.0,
             bracket = risk.bracket(entry, stop)
         except ValueError as exc:
             bracket = {"error": str(exc)}
-    buy_cost = risk.indian_costs(qty * entry, side="buy", mode=mode)
-    return {"symbol": symbol, "qty": qty, "limits": limits,
-            "bracket": bracket, "buy_leg_cost": buy_cost,
-            "allowed": qty > 0 and limits["ok"]}
+    elif stop > entry:
+        # Short: stop above the entry, target below it.
+        try:
+            bracket = risk.bracket_short(entry, stop)
+        except ValueError as exc:
+            bracket = {"error": str(exc)}
+    entry_side = "sell" if stop > entry else "buy"
+    entry_leg_cost = risk.indian_costs(qty * entry, side=entry_side,
+                                       mode=mode)
+    result = {"symbol": symbol, "qty": qty, "sizing": sizing,
+              "limits": limits, "bracket": bracket,
+              "buy_leg_cost": entry_leg_cost,
+              "entry_leg_cost": entry_leg_cost,
+              "allowed": qty > 0 and limits["ok"]}
+    if expectancy is not None:
+        result["kelly_fraction"] = risk.kelly_fraction(
+            win_rate, avg_win, avg_loss)
+    return result
 
 
 def _h_get_portfolio():
@@ -200,7 +223,15 @@ def _h_place_paper_order(symbol, side, qty, price, stop=None, target=None,
     if side == "SELL":
         return _portfolio.sell(symbol, qty, price, reason=reason,
                                strategy=strategy)
-    raise ValueError(f"side must be BUY or SELL, got {side!r}")
+    if side == "SHORT":
+        # Intraday short entry: stop must be above the entry, target
+        # below it (portfolio.short enforces both).
+        return _portfolio.short(symbol, qty, price, stop=stop, target=target,
+                                strategy=strategy, reason=reason, mode=mode)
+    if side == "COVER":
+        return _portfolio.cover(symbol, qty, price, reason=reason,
+                                strategy=strategy)
+    raise ValueError(f"side must be BUY, SELL, SHORT or COVER, got {side!r}")
 
 
 def _h_write_journal(text, kind="note", symbol=""):
@@ -287,11 +318,11 @@ register(ToolSpec(
 
 register(ToolSpec(
     name="check_risk",
-    description="Position size, bracket stop/target, Indian costs and limit checks for a planned trade. No state change.",
+    description="Position size, bracket stop/target, Indian costs and limit checks for a planned trade. No state change. Sizing is fixed-fractional (0.5% risk) unless a MEASURED expectancy is passed (win_rate/avg_win/avg_loss from real round trips), in which case it sizes at half-Kelly and reports sizing 'half-kelly'. Works for longs (stop < entry) and intraday shorts (stop > entry).",
     args={"symbol": {"type": "string", "required": True, "description": "e.g. TCS.NS"},
           "capital": {"type": "number", "required": True, "description": "paper capital in Rs"},
           "entry": {"type": "number", "required": True, "description": "planned entry price"},
-          "stop": {"type": "number", "required": True, "description": "stop-loss price (< entry)"},
+          "stop": {"type": "number", "required": True, "description": "stop-loss price (< entry for a long, > entry for a short)"},
           "day_pnl": {"type": "number", "required": False, "default": 0.0, "description": "today's P&L in Rs"},
           "trades_today": {"type": "integer", "required": False, "default": 0},
           "consecutive_losses": {"type": "integer", "required": False, "default": 0},
@@ -300,7 +331,13 @@ register(ToolSpec(
           "now": {"type": "string", "required": False, "default": None,
                   "description": "\"HH:MM\" IST, or omit for now"},
           "risk_per_trade": {"type": "number", "required": False, "default": 0.005,
-                             "description": "fraction of capital risked (0.005 = 0.5%)"}},
+                             "description": "fraction of capital risked (0.005 = 0.5%)"},
+          "win_rate": {"type": "number", "required": False, "default": None,
+                       "description": "measured win rate 0..1 from real round trips (all three expectancy args together switch sizing to half-Kelly; omit all three for fixed-fractional)"},
+          "avg_win": {"type": "number", "required": False, "default": None,
+                      "description": "measured mean winning round-trip P&L in Rs (after costs)"},
+          "avg_loss": {"type": "number", "required": False, "default": None,
+                       "description": "measured mean losing round-trip P&L magnitude in Rs (after costs, positive)"}},
     scope="read:risk", handler=_h_check_risk))
 
 register(ToolSpec(
@@ -310,13 +347,13 @@ register(ToolSpec(
 
 register(ToolSpec(
     name="place_paper_order",
-    description="Place a SIMULATED (paper) buy/sell in the portfolio. No real money, no broker. Intraday buys require a stop.",
+    description="Place a SIMULATED (paper) order in the portfolio. No real money, no broker. BUY/SELL are long entries/exits; SHORT opens an intraday short (stop must be above the entry, target below it) and COVER closes one. Intraday buys require a stop; intraday shorts require a stop above the entry. Shorts are intraday only.",
     args={"symbol": {"type": "string", "required": True, "description": "e.g. TCS.NS"},
-          "side": {"type": "string", "required": True, "description": "BUY or SELL"},
+          "side": {"type": "string", "required": True, "description": "BUY, SELL, SHORT (intraday short entry) or COVER (close a short)"},
           "qty": {"type": "integer", "required": True, "description": "whole shares"},
           "price": {"type": "number", "required": True, "description": "fill price in Rs"},
-          "stop": {"type": "number", "required": False, "default": None, "description": "bracket stop (required for intraday buys)"},
-          "target": {"type": "number", "required": False, "default": None, "description": "take-profit target"},
+          "stop": {"type": "number", "required": False, "default": None, "description": "bracket stop (required for intraday buys; for intraday shorts it must be above the entry price)"},
+          "target": {"type": "number", "required": False, "default": None, "description": "take-profit target (for shorts, below the entry price)"},
           "strategy": {"type": "string", "required": False, "default": "", "description": "strategy name for the journal"},
           "reason": {"type": "string", "required": False, "default": "", "description": "why this order"},
           "mode": {"type": "string", "required": False, "default": None, "description": "intraday or delivery"}},

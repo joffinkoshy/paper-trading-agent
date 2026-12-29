@@ -531,6 +531,24 @@ def get_strategy(name):
     return STRATEGIES.get(name)
 
 
+def register_strategy(name, strategy):
+    """Register a Strategy object at runtime under ``name`` (overwriting
+    any existing entry of the same name) and return it.
+
+    This is the only way innovator.py adds variants / inventions: they
+    live in the live registry for the current process so backtest.py can
+    replay them by name, and their provenance is stored in the
+    ``strategy_variants`` table (db.py). Nothing here is persisted to
+    the strategies table and no built-in strategy's rules are changed.
+    Raises ValueError unless ``strategy`` is a Strategy instance.
+    """
+    if not isinstance(strategy, Strategy):
+        raise ValueError("register_strategy: strategy must be a "
+                         "strategies.Strategy instance")
+    STRATEGIES[name] = strategy
+    return strategy
+
+
 def list_strategies(mode=None):
     """All registered strategies, optionally filtered by mode."""
     return [s for s in STRATEGIES.values() if mode is None or s.mode == mode]

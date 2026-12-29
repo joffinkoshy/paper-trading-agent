@@ -17,7 +17,8 @@ disables any setup whose after-cost expectancy is negative.
 - **Rule-based planner by default, LLM strictly optional.** The planner
   reasons with explicit logged traces (regime, setup, risk, lesson check)
   and a `Reasoner` interface. An LLM reasoner (`llm_reasoner.py`) can
-  plug into it — Gemini (free tier, your own key via env var) or local
+  plug into it — Groq (`openai/gpt-oss-120b`, your own key via env var),
+  Gemini (free tier, your own key via env var) or local
   Ollama — but with no key and no Ollama it runs exactly as before on
   rules. See "LLM reasoner (optional)" below.
 - **Two modes, one risk engine.** Graham value investing and Gujral
@@ -50,9 +51,36 @@ disables any setup whose after-cost expectancy is negative.
 ```bash
 pip install -r requirements.txt   # only requests; stdlib otherwise
 python agent.py run --mode intraday --symbols RELIANCE.NS,TCS.NS,INFY.NS
+```
+
+Graph commands need the project venv (LangGraph cannot be installed
+into the system Python here — PEP 668 + a Debian `typing_extensions`
+conflict — so it lives in `.venv` only):
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python agent.py multi --mode intraday --symbols TCS.NS            # plan only, stops at the checkpoint
+.venv/bin/python agent.py multi --mode intraday --symbols TCS.NS --confirm  # resume past the checkpoint and execute
+.venv/bin/python agent.py diagnose --strategy vwap_pullback --walkforward
+.venv/bin/python agent.py diagnose --run 16
+```
+
+Every non-graph command works on either interpreter (`python3 agent.py
+report` and `.venv/bin/python agent.py report` both work); `python3
+agent.py multi` on system Python prints the venv command instead of
+crashing.
+
+```bash
 python agent.py run --mode value --symbols RELIANCE.NS,TCS.NS,INFY.NS
 python agent.py run --mode intraday --symbols TCS.NS --reasoner mock   # LLM plumbing test, no key/server
 python agent.py run --mode intraday --symbols TCS.NS --reasoner gemini # needs GEMINI_API_KEY; falls back to rules without it
+python agent.py analyze --symbols TCS.NS                  # four analysts + bull/bear debate, no trades
+python agent.py chart --symbols TCS.NS                    # chart PNG + computed chart description (computed, not seen)
+.venv/bin/python agent.py innovate --strategy vwap_pullback --rounds 3   # mutate a diagnosed strategy (walk-forward per variant)
+.venv/bin/python agent.py design --invent                 # invent new strategies, each walk-forward tested
+python agent.py hypothesise                               # test one stored paper hypothesis (encode, walk-forward, diagnose, mutate, reflect)
+.venv/bin/python agent.py statlearn                       # learn a classifier strategy, walk-forward test it, register it
+python reflection.py --premise-review vwap_pullback       # premise review for a repeatedly-failing strategy
 python agent.py backtest --strategy orb --symbols RELIANCE.NS --days 60
 python agent.py backtest --all --days 270
 python agent.py backtest --all --walkforward --days 270   # v3: folds + hold-out; only this mode can PASS
@@ -69,12 +97,27 @@ python agent.py report
 
 | File | What it is |
 |---|---|
-| `agent.py` | CLI only (run / backtest / journal / recall / research / learn / report) |
+| `agent.py` | CLI only (run / backtest / journal / recall / research / learn / report / multi / diagnose / analyze / innovate / design / team / reflect / ir / hypothesise / statlearn / chart) |
+| `graph.py` | LangGraph multi-agent system: supervisor, researcher, meta_agent, four parallel analysts, debate, trader, risk_agent, portfolio_manager, orchestrator, executor, critic, innovator, memory_agent, reflection_agent; `run_multi_agent`; interrupt-before-executor human-in-the-loop checkpoint (venv only) |
+| `analysts.py` | Four rule-based analysts (fundamentals, technical, market structure, news sentiment) over real market data / the Graham screen; `analyze_symbol` returns all four |
+| `debate.py` | Rule-based bull vs bear debate over the analyst reports (cited facts, scored); returns winner/verdict/rounds |
+| `innovator.py` | Strategy Designer: `mutate` (diagnosis-driven mutations — ADX gate, relative volume, tight stop, skip-ranging, 2R target — each walk-forward tested, kept only on OOS expectancy > 0 over ≥ 10 OOS round trips) and `invent` (novel rule combinations, same keep rule) |
+| `diagnosis.py` | Backtest/run diagnosis: cost attribution, regime, source comparison, statistical verdict |
 | `agent_v1.py` | The original v1 single-file agent, preserved for history |
-| `planner.py` | Perceive → Plan → Act → Observe loop, reasoning traces, lesson recall, pre-execution critique, stopping conditions, checkpointing |
-| `llm_reasoner.py` | Optional LLM reasoners behind the planner's `Reasoner` interface: Gemini (free tier, `GEMINI_API_KEY` env var only), local Ollama (`llama3.1:8b`), and a mock reasoner for plumbing tests. Every reply is parsed defensively and the rule-based safety vetoes always win; an unavailable backend falls back to rules. |
+| `planner.py` | Perceive → Plan → Act → Observe loop, reasoning traces, lesson recall, pre-execution critique, stopping conditions, checkpointing; `propose_plan` is the plan-only path the graph's trader node uses (same evaluation + sizing, no trades placed) |
+| `llm_reasoner.py` | Optional LLM reasoners behind the planner's `Reasoner` interface: Groq (`openai/gpt-oss-120b`, fallback `openai/gpt-oss-20b`, `GROQ_API_KEY` env var only), Gemini (free tier, `GEMINI_API_KEY` env var only), local Ollama (`llama3.1:8b`), and a mock reasoner for plumbing tests. Every reply is parsed defensively and the rule-based safety vetoes always win; an unavailable backend falls back to rules. `llm_complete()` is a generic free-text completion helper for the paper researcher / reflection modules (same backend preference, returns text or None, never raises). |
+| `papers.py` / `hypothesise.py` | Paper researcher + hypothesis loop: arXiv mechanism extraction → falsifiable hypothesis (`hypotheses` table) → encode → walk-forward → diagnose → one mutate round → reflect. Real output in `RUN_LOG_DISC_W2.md`. |
+| `statlearn.py` | Statistical learning: 14 causal OHLCV+indicator features, logistic regression (sklearn, or a from-scratch numpy fallback when sklearn is absent) + gradient boosting (sklearn only); walk-forward mirrors `backtest.py`; trades through the existing `backtest_symbol` replay and Indian cost model; leakage checked (per-fold timestamp asserts + label-shuffle control). Registered in the pool with its real track record. Real output in `RUN_LOG_DISC_W3.md`. |
+| `chartvision.py` | Chart rendering + computed chart description: PNG charts (`charts/<SYMBOL>_<date>.png`: candles, volume, EMA20/EMA50, daily VWAP, pivot levels, swing highs/lows) and a structured description that is **computed from the real bars, not seen** (`source: "computed"`). A vision-LLM path exists as interface + stub only — not connected. Real output in `RUN_LOG_DISC_W4.md`. |
+| `datasources.py` | Free data-source probes: `probe_yahoo_interval()` / `probe_all()` / `get_yahoo_interval()` (Yahoo intervals beyond the 5m cap — 1h/30m/1d/1wk/1mo — same bar shape as `market.py`). Stooq daily CSV is JS-challenged and NSE's API is Akamai-blocked from this environment. Real output in `RUN_LOG_DISC_W5.md`. |
 | `config.py` | Policy constants + written investment policy (0.5% risk/trade, 2% daily-loss halt, 15:15 square-off, Graham 25–75% allocation, Indian cost rates verified against Zerodha 29 Dec 2026) |
-| `db.py` | SQLite `agent.db`, all SQL lives here (trades, episodes, lessons, strategies, journal, runs, observations) |
+| `db.py` | SQLite `agent.db`, all SQL lives here (trades, episodes, lessons, strategies, journal, runs, observations, embeddings, diagnoses, strategy_variants, specialists, ir_programs, reflections) |
+| `pool.py` | Specialist pool registry (`seed_pool`, `get_pool`): the 4 analysts, debaters, Critic, Risk agent and every strategy/variant, each with suited regimes/modes, weight and a track record computed from recorded outcomes only |
+| `meta.py` | Meta agent: `get_market_state` (regime/ADX/volatility per symbol) + `assemble_team` (fresh team per decision from the pool, with a reason for every pick and exclusion; analysts-only "do nothing" team is legitimate) |
+| `ir.py` | Orchestration agent + financial IR: `generate_program` (agent steps + deterministic primitives), `execute_program`, `replay_program`; primitives `weighted_vote`, `veto_if`, `require_evidence`, `cap_position` |
+| `reflection.py` | Reflection agent: `reflect` / `reflect_trade` — scores recorded decisions on real subsequent prices, updates pool weights/track records, proposes IR parameter changes (stored, never silently applied). `premise_review(strategy)` — for a repeatedly-failing strategy, asks whether the premise itself is wrong: with an LLM available it writes a short premise review (stored verbatim, labelled advisory); without one it records the structured evidence (regime mismatch, cost share, sample sizes) and no invented conclusions. Premise revisions become new hypotheses in the `hypotheses` table — never silent edits to a strategy. |
+| `persist_builtin_wf.py` | One-off backfill (30 Dec 2026): ran the real plain + walk-forward backtests for the built-in strategies (orb, vwap_pullback, sma_rsi) and stored the combined record in the strategies table |
+| `verify_tt_replay.py` | IR replay verification: recorded-dispatch replay (determinism claim) + default-dispatch replay (live re-execution) for the latest stored program |
 | `market.py` | Price data via Yahoo Finance free chart API (daily + 5m/15m intraday), retries with backoff, never invents prices |
 | `indicators.py` | SMA, EMA, RSI, MACD, ATR, ADX, VWAP, pivot points, previous-day high/low |
 | `screener.py` | Graham defensive screen (parameterised); fundamentals from Screener.in public pages (no key, no login), Yahoo quote as fallback; returns `data_unavailable` when both are blocked — never a guessed pass |
@@ -90,6 +133,9 @@ python agent.py report
 | `metrics.py` | Pure risk/return metrics over an equity curve + per-trade P&L: Sharpe, Sortino, Calmar, CAGR, profit factor, max drawdown + drawdown duration, expectancy (Rs and R). Returns None on insufficient data, never a fabricated number; `python metrics.py` runs its self-test |
 | `agent.db` | SQLite state (created on first run) |
 | `portfolio.json`, `memory.json` | v1 state files — history only, no longer read |
+| `RUN_LOG_MULTIAGENT.md` | Real terminal output from the multi-agent verification runs (29–30 Dec 2026) |
+| `RUN_LOG_DISCOVERY.md` | Real terminal output from the discovery-phase verification runs (30 Dec 2026): Groq reasoner, paper hypotheses, statistical learning, chart vision, premise review, data-source probes |
+| `RUN_LOG_TRADINGTEAM.md` | Real terminal output from the TradingTeam-style orchestration verification runs (30 Dec 2026) |
 | `RUN_LOG.md` | Real terminal output from the verification runs |
 | `RUN_LOG_WF.md` | Real terminal output from the v3 walk-forward verification runs (29 Dec 2026) |
 | `RUN_LOG_LLM.md` | Real terminal output from the LLM-reasoner verification runs (default, mock, Gemini-no-key fallback, Ollama-no-server fallback) |
@@ -125,6 +171,12 @@ HOLD whatever the model says. Every step's trace and the journal's
 "run started" line record which reasoner decided.
 
 ```bash
+# Use Groq (OpenAI-compatible API) — get a key at https://console.groq.com/keys
+# and export it in your shell (add the line to ~/.zshrc so it persists);
+# never paste the key into code, config or docs.
+export GROQ_API_KEY="your-groq-key-here"
+python agent.py run --mode intraday --symbols TCS.NS --reasoner groq
+
 # Use Gemini (free tier) — get a free key at https://aistudio.google.com/apikey
 # and export it in your shell; never paste it into code, config or docs.
 export GEMINI_API_KEY="your-free-key-here"
@@ -134,21 +186,331 @@ python agent.py run --mode intraday --symbols TCS.NS --reasoner gemini
 # then: ollama pull llama3.1:8b && ollama serve
 python agent.py run --mode intraday --symbols TCS.NS --reasoner ollama
 
-# --reasoner auto (the default) tries Gemini if a key is set, else Ollama if
-# it answers, else the rules. --reasoner rule forces rules; --reasoner mock
-# runs a canned HOLD to test the plumbing with no key and no server.
+# --reasoner auto (the default) tries Groq first when GROQ_API_KEY is set,
+# else Gemini if GEMINI_API_KEY is set, else Ollama if it answers, else the
+# rules. Groq defaults to openai/gpt-oss-120b and retries once with
+# openai/gpt-oss-20b on an HTTP / model error before falling back to the
+# rules. Every step's trace records the model, token usage and latency.
 # The same choice is available as the AGENT_REASONER env var
-# (auto|rule|gemini|ollama|mock). A requested backend that is unavailable
-# falls back to rule-based with a clear log line — it never crashes a run
-# and never calls a paid API.
+# (auto|rule|groq|gemini|ollama|mock). A requested backend that is
+# unavailable falls back to rule-based with a clear log line — it never
+# crashes a run and never calls a paid API.
 ```
 
-Verification (real runs, 29 Dec 2026 — full output in `RUN_LOG_LLM.md`):
-default run → rule-based, exit 0; `--reasoner mock` → mock path, logged as
-mock; `--reasoner gemini` with no key → rule-based fallback, no API call;
-`--reasoner ollama` with no server → rule-based fallback, no model call.
-A live Gemini or Ollama reply has not yet been exercised end-to-end in this
-environment (no key, no server here) — that is the remaining check.
+Verification (real runs, 30 Dec 2026 — full output in
+`RUN_LOG_DISC_W1.md`): Groq plumbing verified with stubbed HTTP
+responses (endpoint, Bearer header, body shape, fallback-model retry,
+token/latency trace lines, no-key fallback); `--reasoner groq` with no
+key → rule-based fallback, no API call (run 24, pass, exit 0). A live
+Groq call is verified separately by the parent (the key is never stored
+in this repo). The earlier Gemini/Ollama fallback paths are in
+`RUN_LOG_LLM.md`.
+
+## Multi-agent graph (LangGraph)
+
+`graph.py` orchestrates the existing modules as LangGraph agents
+(architecture + text diagram in `docs/ARCHITECTURE.md` s.8–s.9). The
+planner loop, risk engine, memory, learning, research and diagnosis
+modules do the work; the graph only routes between them. The flow is
+TradingAgents-style with a TradingTeam layer on top (s.10 below):
+meta assembles the team -> analysts -> debate -> trader proposal ->
+risk -> portfolio manager (fund boss) -> orchestrator (IR program) ->
+checkpoint -> executor (approved proposals only) -> critic (->
+innovator) -> memory -> reflection.
+
+| Agent | What it does | Module it calls |
+|---|---|---|
+| supervisor | Routes between agents, enforces `max_steps`, writes each routing decision into the message log. No trading. | — |
+| researcher | Researches the goal's strategy queries on the web and backtests what it finds. | `research.research_strategy` |
+| analysts (×4, parallel) | Fundamentals, technical, market structure and news sentiment reports for each symbol, from real market data / the Graham screen. | `analysts.{fundamentals,technical,market_structure,news_sentiment}_analyst` |
+| debate | Bull vs bear over the analyst reports; winner, verdict, rounds, cited-fact scores. | `debate.debate` |
+| trader | Proposes a trade plan (symbol, side, qty, entry, stop, target, strategy, reason, confidence) from fresh bars with the same evaluation + sizing as the planner loop. Places nothing. | `planner.propose_plan` |
+| risk_agent | **The only agent that can veto a trade at run level.** Checks limits and sizing, and vets each proposal (qty, 1.5R minimum, position cap); a run-level veto goes to `risk_vetoes` AND the journal. A vetoed plan is routed to the critic, never to the executor. | `risk.check_limits`, `size_position`, `half_kelly_qty` |
+| portfolio_manager | **The fund boss: final approve/reject per proposal on recorded evidence only** — risk approval, the strategy's out-of-sample record, the debate verdict, position limits. It can reject a risk-approved trade, and a rejection routes to the critic, never to the executor. | strategies-table OOS record, debate verdict, `risk_approvals` |
+| executor | Places ONLY the PM-approved proposals as paper trades. Guarded by the human-in-the-loop checkpoint. | `portfolio.buy` / `short` / `sell` / `cover` |
+| critic | Diagnoses the latest backtest report and/or the run; recommendations become lessons. A new failed diagnosis with mutation rounds left queues the innovator. | `diagnosis.diagnose_backtest`, `diagnose_run` |
+| innovator | Mutates a diagnosed strategy (ADX gate, relative volume, tight stop, skip-ranging, 2R target), each variant walk-forward tested with a real number. Bounded to 3 rounds per strategy per run. | `innovator.mutate` |
+| memory_agent | Recalls lessons/episodes for the symbols, reviews the run, consolidates only when the goal asks for it. | `memory.Memory`, `learning.review_run` |
+
+**What is LangGraph vs hand-rolled:** the graph, its conditional
+edges, the parallel analyst fan-out, the `MemorySaver` checkpointer
+and the `interrupt_before` checkpoint are LangGraph; the agents, the
+state machine's routing rules, the veto authority, the PM's decision
+rules and every trading decision are hand-rolled code on top of the
+existing modules. No agent is an LLM call — the analysts, debate, PM
+and innovator are rule-based (the analysts compute from market data,
+the debate scores cited facts, the PM applies deterministic rules to
+recorded evidence, the innovator applies fixed rule changes from a
+library); the reasoner inside the trader is the same rule-based /
+optional-LLM reasoner as `agent.py run`.
+
+**Human-in-the-loop:** without `--confirm`, `multi` stops BEFORE the
+executor node, prints the supervisor's plan, the proposals, the risk
+vetting and the PM's decisions, and exits — no trade is placed.
+Re-run with `--confirm` to resume past the checkpoint and execute only
+the PM-approved proposals (paper trades only). If the PM approves
+nothing there is nothing to execute: the run skips the executor
+entirely (no checkpoint stop) and ends with status `done`. The
+checkpointer is in-process (`MemorySaver`): a `--confirm` run in a new
+process re-runs the pre-execution agents fresh, then resumes past its
+own checkpoint.
+
+**Honest limitations:** no LangSmith tracing — the journal + run logs
+remain the observability; LangSmith can be added later with a key.
+The researcher depends on DuckDuckGo, which returned HTTP 202 from
+this environment during verification (29–30 Dec 2026), so research
+failed honestly and was recorded, not invented. The analysts, debate
+and PM are rule-based, not LLM calls: the news/sentiment analyst has
+no live news feed (DuckDuckGo HTTP 202), so it falls back to
+price-derived sentiment and says so. The PM's OOS-record check depends
+entirely on recorded backtests in the strategies table — a strategy
+with no stored walk-forward record can never be approved, however
+good its live signal looks (that is the rule working as designed, not
+a bug: on 30 Dec 2026 a risk-approved BUY via vwap_pullback was
+rejected for exactly that reason). The risk agent's sizing is a
+reference at a 1% stop distance on the latest close; the trader
+re-sizes per live signal/stop. The 29–30 Dec 2026 verification runs
+(full output in `RUN_LOG_MULTIAGENT.md`) ran out of market hours, so
+the risk agent recorded a session-clock time note (not a veto) and the
+trader proposed nothing — the planner's own per-trade risk check
+re-enforces the session gate, so no trade could slip through. A veto
+has not yet been observed end to end in a live run.
+
+**Verification, 30 Dec 2026 (workstream 3, real sibling modules):**
+`analyze` on TCS.NS — four real analyst reports, debate winner bear
+(16 vs 6 cited facts). Full `multi` on TCS.NS intraday, rule-based —
+research FAILED (DuckDuckGo HTTP 202, recorded), analysts -> debate
+(bear) -> trader proposed 0 trades (ORB window closed out of hours;
+no uptrend) -> risk time note (not a veto) -> PM nothing to decide ->
+executor skipped -> critic -> memory, status `done`, 0 trades.
+PM decisions were verified directly against the real DB: a
+risk-approved BUY via vwap_pullback was REJECTED ("no recorded
+backtest at all for strategy 'vwap_pullback' — no OOS evidence"), a
+risk-approved BUY via researched_macd_crossover was REJECTED ("no
+out-of-sample record ... plain verdict FAIL"), and the approve path was
+verified in a temp DB with a seeded OOS-PASS record. The checkpoint +
+executor were verified through the real graph in a temp DB: `invoke`
+stopped with `executor` pending and 0 trades, and resuming placed
+exactly the one approved paper trade (BUY 10 TCS.NS @ Rs 2492.40).
+`innovate --strategy vwap_pullback --rounds 3` — baseline walk-forward
+FAIL (OOS expectancy Rs 11.46 over 7 round trips, too few to trust);
+12 variants tested, 0 kept; the ADX-gate variant
+(`vwap_pullback_adx_gate`) gave OOS expectancy Rs 11.46 over 7 RT,
+verdict FAIL, disabled; best was `vwap_pullback_relvol_skip_ranging`
+(Rs 45.33 over 6 RT, still FAIL/disabled — below the 10-RT keep rule).
+`design --invent` — 3 inventions tested, 0 kept (best
+`invented_vwap_vol_spike`, OOS expectancy Rs −17.12 over 7 RT). The
+planner `run` regression still passes after the `propose_plan`
+refactor (run 20, HOLD, exit 0). Raw output: `/tmp/w3_verify.txt`.
+
+## TradingTeam-style orchestration (meta / IR / reflection)
+
+Modelled on TradingTeam (Zhang, Meng & Fan, arXiv:2612.23566v1, 15 Dec
+2026): a meta agent that assembles a fresh team per decision from a
+shared pool, an orchestration agent that generates an executable
+program in a financial intermediate representation (IR), and a
+reflection agent that updates both the pool and the IR primitives
+from what the market actually did after each decision. The full spec
+is in `docs/ARCHITECTURE.md` s.10. The flow is now: meta assembles
+the team → researcher → analysts → debate → trader → risk → PM →
+orchestrator (IR program) → checkpoint → executor → critic →
+innovator → memory → reflection.
+
+**Specialist pool (`pool.py`, table `specialists`).** 36 specialists:
+4 analysts, 2 debaters, Critic, Risk agent, 28 strategies/variants.
+Each has suited regimes/modes, a weight and a track record computed
+from recorded outcomes only — a recorded OOS FAIL counts as a wrong
+decision, a recorded PASS as a right one; specialists with no
+recorded outcomes are neutral (weight 1.0, 0 decisions) and say so.
+Weight rule (shared by seeding and reflection): 1.0 with no
+decisions, else `0.5 + 0.5 * (correct / decisions)`, clamped to
+[0.1, 1.5]. Re-seeding never overwrites decisions reflection added
+and never re-activates a demoted specialist. `last_outcome` uses the
+vocabulary "right"/"wrong" everywhere (settled 30 Dec 2026).
+
+**Meta agent (`meta.py`).** Reads the current market state (regime
+from ADX: < 20 ranging, 20–25 weak trend, > 25 trending; trend,
+volatility, relative volume) and assembles a fresh team: analysts +
+Critic always; a strategy only if the regime fits, the mode fits, it
+is active, weight ≥ 0.5, and it has no recorded FAIL with negative
+OOS expectancy; debaters and Risk only when a trading strategy is
+selected. In a ranging regime momentum strategies (ORB, VWAP
+pullback) are excluded; in a trending regime mean-reversion ones
+are. An analysts-only team (`trading: False`) is legitimate — the
+supervisor then skips the trader and no trade is proposed. Every
+pick and exclusion carries a reason citing regime fit and/or track
+record. Commands: `python agent.py team --symbols TCS.NS`.
+
+**Financial IR (`ir.py`).** A program is a JSON list of steps;
+each step is `{"step", "op": "agent"|"primitive", "name", "inputs",
+"output_key"}` plus an optional `"condition"`. Primitives (plain,
+auditable Python, exact semantics in the module docstring):
+`weighted_vote` (score-weighted mean over analyst votes, side
+bull/bear/neutral at ±0.1; empty votes → neutral, never a guessed
+vote), `veto_if` (halts all further trade steps when true),
+`require_evidence` (fails closed — no record, no OOS leg, verdict ≠
+PASS, expectancy ≤ minimum, or round trips < minimum all give
+`passed: False` with a stated reason), `cap_position` (half-Kelly
+from a measured expectancy triplet, else fixed-fractional, hard
+capped at 25% of capital). The orchestrator node generates the
+program from the meta agent's team and executes it with a dispatch
+whose agent steps return the graph nodes' *recorded* outputs (agents
+are never re-run inside the program); the primitives run live. If a
+primitive contradicts the PM — a PM-approved proposal whose evidence
+gate fails, or a recorded risk veto — the proposal is dropped,
+`ir_veto` is set, and the supervisor routes to the critic, never to
+the executor. A `cap_position` that shrinks a proposal's qty is
+applied to the approved proposal. Programs + inputs + outputs are
+stored in `ir_programs` and replayable: `python agent.py ir --show
+<id>` / `--replay <id>` (replay never places a trade).
+
+**Reflection agent (`reflection.py`).** Scores real recorded
+decisions once subsequent prices are observable — closed paper
+trades, kept-then-retested variants, debate verdicts vs the next
+session's close — and updates the pool (decisions/correct/wrong,
+weight via the rule above, demotion at 3 consecutive wrongs) and
+proposes IR parameter changes, stored in the reflection row's
+`changes_json` (never silently applied). Commands: `python agent.py
+reflect` (idempotent — re-running scores nothing already reflected).
+
+**Verification, 30 Dec 2026 (full output in
+`RUN_LOG_TRADINGTEAM.md`).** Pool seeded: 36 specialists, 25 at
+weight 0.5 (all with recorded FAILs), 11 neutral at 1.0 — no
+specialist holds 1.0 from a recorded PASS. Built-in strategies'
+walk-forward records backfilled into the strategies table
+(`persist_builtin_wf.py`): orb FAIL (OOS −₹45.72/37 RT), vwap_pullback
+FAIL (−₹0.83/36 RT), sma_rsi FAIL (−₹204.26/8 RT) — this fixed the
+gap where orb's FAIL lived only in run logs and the Meta agent
+selected it on regime fit alone. Team assembly: TCS.NS ranging (ADX
+17.7) → analysts-only, 31 excluded with reasons; RELIANCE.NS
+trending (ADX 36.0) → also analysts-only, but for a different reason
+(momentum passes the regime gate, fails on track record); value mode
+on TCS.NS → trading team with graham_value + bull/bear + Risk.
+Full `multi` run (rule-based, no key): researcher → meta →
+analysts → debate (bear) → trader skipped → risk → PM (no
+proposals) → orchestrator (IR program 10, 11 steps, status done, no
+contradiction) → critic → memory → reflection (0 new, 3 pending) →
+done, 0 trades. IR replay: recorded-dispatch replay of program 10
+identical on 11/11 steps; live re-execution differs only on the
+flagged sources (news/network, risk wall-clock, memory recall
+ranking) — no deterministic primitive differs. IR-veto path verified
+in isolation: a PM-approved BUY via vwap_pullback was dropped by
+`require_evidence` (OOS FAIL, −₹0.83/36 RT), `ir_veto: True`.
+Reflection id 4 (recorded): keeping `vwap_pullback_relvol` ACTIVE on
++₹1.80/32 RT was scored **wrong** against the 11-symbol re-test
+(−₹17.54/118 RT, swing −₹19.34/trade); the specialist went 5 → 6
+decisions, 2 correct / 4 wrong, weight 0.5 → 0.6667. Its primitive
+proposal was applied: the IR evidence bar `min_oos_round_trips`
+10 → 20 (verified on a temp-DB fixture: a 12-RT PASS record fails at
+20, passes at 10). The holdout-pass proposal is deferred: the
+`strategy_variants` table has no hold-out expectancy (Rs) column to
+gate on. `agent.py team`, `reflect` and `ir` all run on system
+Python (no LangGraph needed).
+
+**Honest limitations.** The debate node still runs even when the
+Meta agent excluded the debaters (the analysts fan back in at the
+debate node by graph construction; the debate proposes nothing, so
+this is a cosmetic inconsistency, not a trading one). No live trade
+or live veto has been observed end to end — every verification run
+was out of market hours, so all runs had 0 trades; the orchestrator's
+cap path is unit-verified at the primitive level but has never fired
+on a live approved proposal (no strategy has a passing OOS record to
+approve). The reflection pool has exactly one recorded reflection so
+far (id 4); trade/debate scoring paths are verified only on temp-DB
+fixtures (no closed paper trade exists yet; the next session after
+the 30 Dec debate had not closed). Intraday history is still capped
+at ~60 sessions by the free API. The IR evidence bar (20 RT) is
+deliberately stricter than the innovator keep rule (10 RT) — the two
+are different gates and say so.
+
+## Discovery phase — learning to invent (30 Dec 2026)
+
+The gap the 29 Dec questions exposed: the system could vary strategies
+but not invent them, because (a) no real reasoning engine was switched
+on, (b) it copied rules without understanding mechanisms, (c) its
+feature space was fixed, (d) it never saw a chart, (e) no model ever
+learned from data, and (f) reflection only tuned weights, never
+premises. This phase closes those gaps. Full output in
+`RUN_LOG_DISC_W1.md`–`RUN_LOG_DISC_W5.md` (consolidated in
+`RUN_LOG_DISCOVERY.md`).
+
+**Groq reasoner — reasoning switched on** (`llm_reasoner.py`).
+`GroqReasoner` on Groq's OpenAI-compatible endpoint, default model
+`openai/gpt-oss-120b`, one retry with `openai/gpt-oss-20b` on an HTTP /
+model error, then rules. Key only from `GROQ_API_KEY` (never in code,
+config, docs or logs). `auto` now prefers Groq → Gemini → Ollama →
+rules; `--reasoner groq` works on `run` and `multi`. Every LLM decision
+logs model, tokens and latency. The plumbing was verified with stubbed
+HTTP responses (endpoint, Bearer header, body shape, retry, no-key
+fallback); a live Groq call is verified separately by the parent, since
+the key is never stored in this repo. `llm_complete()` is the generic
+free-text helper the paper researcher and reflection use.
+
+**Paper hypotheses** (`papers.py`, `hypothesise.py`, `hypotheses`
+table). The researcher fetches arXiv papers (free API, no key) and
+extracts the MECHANISM — why an effect should exist, under what
+conditions — rule-based from the abstract's own sentences (works with
+no LLM), optionally LLM-summarised when a key is set. Each mechanism
+becomes a falsifiable hypothesis with a prediction and conditions.
+`agent.py hypothesise` runs one loop: encode → walk-forward → diagnose
+→ one mutate round → reflect → record `confirmed` / `refuted` /
+`inconclusive`. A mechanism the indicator library cannot encode is
+recorded as not-encodable with the reason — never forced. Results so
+far: 6 hypotheses ingested (TradingAgents, TradingTeam, Shi & Zhou
+time-series momentum, 3 mean-reversion papers); hypothesis 3 (63-day
+time-series momentum) **refuted** (OOS −₹396.93/10 RT, 0 kept of 5
+mutations); hypothesis 6 (mean reversion, Bollinger encoding)
+**refuted** (OOS −₹286.21/9 RT, 0 kept of 5 mutations). CONFIRMED
+needs a walk-forward PASS of the original encoding.
+
+**Statistical learning** (`statlearn.py`). 14 causal OHLCV+indicator
+features, label = next-5-day return > +1.5%. Logistic regression
+(sklearn 1.10.0, or a from-scratch numpy fallback when sklearn is
+absent — never claimed otherwise) and gradient boosting (sklearn
+only). Walk-forward mirrors `backtest.py` (IS 180 / OOS 90 / step 90,
+60-bar hold-out); trades go through the existing `backtest_symbol`
+replay and Indian cost model. Leakage is checked, not assumed:
+per-fold timestamp asserts plus a label-shuffle control. **Both models
+FAIL and are DISABLED:** logreg OOS −₹343.49/trade (25 RT, win 12%,
+PF 0.12, Sharpe −2.34); gradient boosting −₹146.34/trade (26 RT, win
+31%, PF 0.35, Sharpe −1.50). The shuffle control matches the real
+result, so no signal was learned. Registered as `statlearn_logreg` /
+`statlearn_gb` (strategy_variants rows 53/54, specialists disabled,
+Meta excludes both). Run: `.venv/bin/python agent.py statlearn`.
+
+**Chart vision** (`chartvision.py`). Renders a daily chart PNG per
+symbol (`charts/<SYMBOL>_<date>.png`: candles, volume, EMA20/EMA50,
+daily VWAP, pivot levels, swing highs/lows) and produces a structured
+description that is **computed from the real bars, not seen** (`source:
+"computed"`): trend structure, swing highs/lows with dates, volume
+climaxes, failed 20-day breakouts, range/VWAP position. Logged to the
+journal so the debate can cite it. A vision-LLM path exists as
+interface + stub only — **not connected** (no vision model is
+confirmed on the current Groq account). Rendering needs matplotlib
+(present in system Python and now in the venv, 3.11.2). Run:
+`python agent.py chart --symbols TCS.NS`.
+
+**Deeper reflection** (`reflection.py`, `premise_review`). For a
+repeatedly-failing strategy (2+ FAIL diagnoses, 2+ wrong reflections,
+or a kept variant later refuted), reflection now asks whether the
+premise itself is wrong. With an LLM it writes a short premise review
+(stored verbatim, labelled advisory); without one it records the
+structured evidence and no invented conclusions. Premise revisions
+become new hypotheses — never silent edits. Recorded so far:
+vwap_pullback premise review (reflection 7, journal 300): 5 FAIL
+diagnoses, 43 FAILs across the family, cost share of loss 82.0%,
+regime match false on 6/9 symbols; no replacement premise drafted
+without an LLM (pending in the reflection row). Run:
+`python reflection.py --premise-review vwap_pullback`.
+
+**Expanded data** (`datasources.py`). Probed live: Stooq daily CSV is
+JS-challenged (no data), NSE's API is Akamai-blocked (403), but Yahoo
+intervals beyond the 5m cap work — 1h/730d returns 5,067 bars back to
+2024-01-12, 30m/60d returns 781 bars, 1m/60d is a confirmed 422 cap
+(8 days max). `get_yahoo_interval()` fetches those in `market.py`'s
+bar shape. The 60-session 5m cap stands; 1h bars extend the lookback
+to ~2 years for hourly/coarser strategies. Any Yahoo symbol works
+(HDFCLIFE, SBILIFE verified) — the universe is not source-limited.
 
 ## Evaluation — backtest (real results, 29 Dec 2026; full output in `RUN_LOG.md`)
 
@@ -228,11 +590,23 @@ chase a pass.
 
 ## Known limitations (read before claiming anything about this project)
 
-- **Rule-based planner by default; LLM optional and unverified live.**
-  "Reasoning" is explicit if/then logic with logged traces unless an LLM
-  reasoner is selected (`--reasoner gemini|ollama`); the Gemini/Ollama
-  backends have been verified only for their fallback paths so far — a live
-  model reply has not yet been exercised (see `RUN_LOG_LLM.md`).
+- **Rule-based planner by default; LLM optional — Groq plumbing
+  verified, live call pending.** "Reasoning" is explicit if/then logic
+  with logged traces unless an LLM reasoner is selected (`--reasoner
+  groq|gemini|ollama`); the Groq backend has been verified with stubbed
+  HTTP responses and a no-key fallback run (run 24, pass), but a live
+  model reply has not yet been exercised in this environment — the key
+  is never stored here, so that check runs separately. The Gemini/Ollama
+  backends have been verified only for their fallback paths so far — a
+  live model reply has not yet been exercised (see `RUN_LOG_LLM.md`).
+- **Statistical learning finds no edge either.** Both learned models
+  (logistic regression, gradient boosting) fail out-of-sample with
+  negative expectancy and are disabled; the label-shuffle control
+  matches the real result, so no signal was learned. See the discovery
+  section above.
+- **Chart vision is computed, not seen.** The chart description is
+  computed from real bars and labelled as such; no vision model has
+  ever looked at a chart in this project.
 - **No live execution.** Paper only. No broker integration is planned.
 - **Fundamentals come from Screener.in, not Yahoo.** Yahoo's quote
   endpoints return HTTP 401 from this environment, so the Graham screen

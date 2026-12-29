@@ -14,7 +14,13 @@ Pipeline (ARCHITECTURE.md sec. 1, ``research.py`` row; sec. 4.5):
                 tried — a strategy, a source URL, or a result is NEVER
                 invented.
   4. backtest — run the real ``backtest.py`` harness over real Yahoo
-                daily bars (Indian cost model included).
+                daily bars (Indian cost model included). The plain
+                backtest is in-sample only and caps at PROVISIONAL, so
+                a PROVISIONAL result with positive expectancy then runs
+                ``backtest.walkforward`` — the only path to a PASS and
+                hence to status 'active' (see ``_decide_status``). The
+                walk-forward criteria in backtest.py are unchanged;
+                this module only wires the existing verdict through.
   5. record   — provenance (source URL, description excerpt, rules,
                 backtest JSON, pass/fail verdict) in the ``strategies``
                 table via ``db.py``; blocked / unusable sources are
@@ -778,9 +784,122 @@ def _existing_strategy(name, db_path=None):
         conn.close()
 
 
+def _stored_verdict(stored_bt):
+    """Final verdict from a stored backtest_json dict, both shapes.
+
+    New combined shape (``_decide_status``): {"plain": <plain report>,
+    "walkforward": <wf report or None>, "verdict": <final verdict>, ...}
+    — the top-level "verdict" is the final verdict. Old shape: a plain
+    backtest report dict whose "verdict" is the plain verdict. Both
+    carry the verdict under the same key, so read it the same way;
+    the combined shape is only distinguished so a missing top-level
+    key can fall back to the plain report's verdict instead of
+    inventing one. Returns "FAILED" when nothing readable is stored.
+    """
+    if not isinstance(stored_bt, dict):
+        return "FAILED"
+    if stored_bt.get("verdict") is not None:
+        return stored_bt["verdict"]
+    plain = stored_bt.get("plain")
+    if isinstance(plain, dict) and plain.get("verdict") is not None:
+        return plain["verdict"]
+    return "FAILED"
+
+
+def _decide_status(bt, strat_name, symbols, days):
+    """Final verdict/status for a researched strategy from its plain
+    backtest report, gating 'active' on walk-forward validation.
+
+    The plain backtest is entirely in-sample and caps at PROVISIONAL,
+    so 'active' was previously unreachable by design. Here, and only
+    here, is the walk-forward leg wired in:
+      * plain PASS (unreachable today — the plain harness caps at
+        PROVISIONAL — kept only for safety) -> 'active'.
+      * plain PROVISIONAL with aggregate expectancy > 0 -> run
+        ``backtest.walkforward`` (the only path to a PASS; its criteria
+        in backtest.py — OOS expectancy > 0, >= 10 OOS round trips,
+        OOS drawdown below buy-and-hold on >= half the segments,
+        WFE >= 0.3 — are unchanged and are NOT re-checked here).
+          - WF PASS  -> status 'active',   final verdict 'PASS'.
+          - WF FAIL  -> status 'disabled', final verdict 'FAIL'.
+          - WF raises, returns no verdict, or returns any other
+            verdict (e.g. PROVISIONAL on < 50 round trips overall)
+            -> status 'candidate', final verdict stays 'PROVISIONAL',
+            and the attempt + reason are recorded honestly.
+      * plain FAIL (or any other verdict) -> the walk-forward leg
+        never runs (it is expensive and a FAIL is already decided);
+        status 'disabled' when expectancy <= 0, else 'candidate'
+        — behaviour unchanged from before.
+
+    Returns (status, combined, walkforward_attempted) where combined
+    is {"plain": bt, "walkforward": wf_report_or_None,
+         "verdict": final_verdict, "walkforward_note": str} — the
+    shape stored in backtest_json, whose top-level "verdict" is
+    always the final verdict string.
+    """
+    plain_verdict = bt.get("verdict")
+    agg = bt.get("aggregate") or {}
+    expectancy = agg.get("expectancy_per_trade_rs")
+    combined = {"plain": bt, "walkforward": None, "verdict": plain_verdict,
+                "walkforward_note": None}
+    if plain_verdict == "PASS":
+        combined["walkforward_note"] = (
+            "walk-forward: not run (plain verdict PASS)")
+        return "active", combined, False
+    if (plain_verdict != "PROVISIONAL" or expectancy is None
+            or expectancy <= 0):
+        # FAIL (or an unexpected verdict): no walk-forward leg, and
+        # the status rule is unchanged — disabled on non-positive
+        # expectancy, candidate otherwise.
+        status = ("disabled" if expectancy is not None and expectancy <= 0
+                  else "candidate")
+        combined["walkforward_note"] = (
+            f"walk-forward: not run (plain verdict {plain_verdict})")
+        return status, combined, False
+    # PROVISIONAL with positive expectancy: the only path that runs
+    # walk-forward validation.
+    try:
+        wf = _backtest.walkforward(strat_name, symbols, days=days)
+    except Exception as exc:
+        combined["walkforward_note"] = (
+            f"walk-forward: inconclusive — attempt failed: {exc}")
+        return "candidate", combined, True
+    combined["walkforward"] = wf
+    wf_verdict = wf.get("verdict") if isinstance(wf, dict) else None
+    agg_oos = (wf.get("aggregate_oos") or {}) if isinstance(wf, dict) else {}
+    oos_exp = agg_oos.get("oos_expectancy_rs")
+    oos_rt = agg_oos.get("oos_round_trips")
+    wfe = wf.get("walkforward_efficiency") if isinstance(wf, dict) else None
+    summary = (f"OOS expectancy Rs {oos_exp}, {oos_rt} round trips, "
+               f"WFE {wfe if wfe is not None else 'n/a'}")
+    if wf_verdict == "PASS":
+        combined["verdict"] = "PASS"
+        combined["walkforward_note"] = f"walk-forward: PASS ({summary})"
+        return "active", combined, True
+    if wf_verdict == "FAIL":
+        combined["verdict"] = "FAIL"
+        combined["walkforward_note"] = f"walk-forward: FAIL ({summary})"
+        return "disabled", combined, True
+    # No usable verdict (None, PROVISIONAL on < 50 round trips, SCREEN
+    # ONLY, ...): not a pass — stay a candidate and keep the plain
+    # PROVISIONAL verdict. The full WF report is stored in combined,
+    # so its reasons are preserved rather than summarised away.
+    combined["verdict"] = "PROVISIONAL"
+    combined["walkforward_note"] = (
+        f"walk-forward: inconclusive — verdict {wf_verdict!r} is not a "
+        f"PASS ({summary}); kept as candidate")
+    return "candidate", combined, True
+
+
 def _record_strategy(name, mode, source_url, source_desc, rules,
                      status, backtest_report, db_path=None):
-    """Upsert the researched strategy's provenance in the strategies table."""
+    """Upsert the researched strategy's provenance in the strategies table.
+
+    ``backtest_report`` is the combined dict from ``_decide_status``
+    ({"plain", "walkforward", "verdict", "walkforward_note"}), so the
+    stored backtest_json holds both backtest legs and the final
+    verdict under its top-level "verdict" key.
+    """
     conn = db.init_db(db_path)
     try:
         conn.execute(
@@ -825,6 +944,21 @@ class StrategyReport:
     contract fields; ``attempts`` is the full honest trail (including
     blocked sources and pages that could not be encoded), and ``status``
     is the strategies-table status ('active' | 'candidate' | 'disabled').
+
+    Status flow (``_decide_status``): the plain backtest is in-sample
+    only and caps at PROVISIONAL, so a researched strategy becomes
+    'active' only when a PROVISIONAL plain result with positive
+    expectancy then PASSES walk-forward validation in backtest.py
+    (OOS expectancy > 0, >= 10 OOS round trips, OOS drawdown below
+    buy-and-hold on >= half the segments, WFE >= 0.3). A walk-forward
+    FAIL disables it; a walk-forward that raises, returns no verdict,
+    or returns any other verdict leaves it a 'candidate' with the
+    plain PROVISIONAL verdict. A plain FAIL never runs walk-forward
+    and is 'disabled' on non-positive expectancy, else 'candidate'.
+    ``backtest`` is the combined dict {"plain": <plain report>,
+    "walkforward": <wf report or None>, "verdict": <final verdict>,
+    "walkforward_note": <str>} so callers see both legs; its
+    top-level "verdict" is always the final verdict string.
     """
     name: str | None = None
     query: str = ""
@@ -908,7 +1042,7 @@ def research_strategy(query, symbols=None, days=_DEFAULT_DAYS,
             report.rules = (json.loads(existing.get("rules_json") or "[]")
                             if existing.get("rules_json") else [])
             report.backtest = stored_bt
-            report.verdict = (stored_bt or {}).get("verdict", "FAILED")
+            report.verdict = _stored_verdict(stored_bt)
             report.status = existing.get("status") or "not_recorded"
             return report
         attempt["outcome"] = (f"encoded as {strat.name} "
@@ -933,22 +1067,30 @@ def research_strategy(query, symbols=None, days=_DEFAULT_DAYS,
             report.description, report.rules = source_desc, rules
             return report
 
+        # Final verdict/status: the plain backtest caps at PROVISIONAL,
+        # so a PROVISIONAL result with positive expectancy runs the
+        # walk-forward leg — the only path to 'active' (see
+        # _decide_status). A plain FAIL never runs walk-forward.
+        status, combined, wf_attempted = _decide_status(
+            bt, strat.name, symbols, days)
+        if wf_attempted:
+            report.attempts.append(
+                {"stage": "walkforward", "url": url,
+                 "outcome": combined["walkforward_note"]})
         agg = bt.get("aggregate") or {}
         expectancy = agg.get("expectancy_per_trade_rs")
-        if bt["verdict"] == "PASS":
-            status = "active"
-        elif expectancy is not None and expectancy <= 0:
-            status = "disabled"   # ARCHITECTURE.md sec. 5
-        else:
-            status = "candidate"
+        wf_report = combined["walkforward"]
+        wf_verdict = (wf_report.get("verdict") if wf_report else "not run")
         _record_strategy(strat.name, strat.mode, url, source_desc, rules,
-                         status, bt, db_path)
+                         status, combined, db_path)
         if _journal is not None:
             try:
                 _journal.log(
                     "review", "",
                     f"research {query!r}: {strat.name} from {url} — "
-                    f"verdict {bt['verdict']} (status {status}), "
+                    f"verdict {combined['verdict']} (status {status}), "
+                    f"plain {bt['verdict']}, "
+                    f"walk-forward {wf_verdict}, "
                     f"aggregate return "
                     f"{agg.get('strategy_return_pct')}% vs buy-and-hold "
                     f"{agg.get('buy_hold_return_pct')}%, "
@@ -964,8 +1106,8 @@ def research_strategy(query, symbols=None, days=_DEFAULT_DAYS,
         report.description = source_desc
         report.rules = rules
         report.mode = strat.mode
-        report.backtest = bt
-        report.verdict = bt["verdict"]
+        report.backtest = combined
+        report.verdict = combined["verdict"]
         report.status = status
         return report
 
@@ -995,7 +1137,20 @@ def _print_report(report):
     for r in report.rules:
         print(f"  - {r}")
     if report.backtest is not None:
-        _backtest._print_report(report.backtest)
+        bt = report.backtest
+        if (isinstance(bt, dict) and isinstance(bt.get("plain"), dict)):
+            # Combined shape: {"plain", "walkforward", "verdict",
+            # "walkforward_note"} — print the plain leg, then one
+            # line for the walk-forward leg.
+            _backtest._print_report(bt["plain"])
+            print(bt.get("walkforward_note")
+                  or "walk-forward: not run")
+        else:
+            # Old shape (a plain report dict, e.g. a stored row from
+            # before walk-forward gating): print it as before.
+            _backtest._print_report(bt)
+            print("walk-forward: not recorded in stored report "
+                  "(predates walk-forward gating)")
     print(f"\nresearch verdict: {report.verdict} "
           f"(strategies-table status: {report.status})")
     return 0 if report.verdict == "PASS" else 1

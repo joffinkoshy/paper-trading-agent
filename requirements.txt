@@ -1,1 +1,4 @@
 requests>=2.31
+langgraph==1.3.6
+scikit-learn>=1.5  # statlearn.py: LogisticRegression + HistGradientBoostingClassifier (installed and verified: 1.10.0 in .venv)
+matplotlib>=3.6  # chartvision.py: chart PNG rendering (installed and verified: 3.11.2 in .venv)

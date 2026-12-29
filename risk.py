@@ -187,6 +187,51 @@ def size_position(capital, risk, entry, stop):
     return max(qty, 0)
 
 
+def sizing_for_strategy(capital, entry, stop, expectancy=None,
+                        risk_per_trade=None):
+    """(qty, method) for one trade from a measured expectancy, or fixed-fractional.
+
+    ``expectancy`` is {"win_rate": p, "avg_win": w, "avg_loss": l} (Rs per
+    trade, after costs) measured from real round trips, or None. When it is
+    present and gives a positive Kelly fraction (f* > 0, i.e. a measured
+    edge), the trade is sized at half-Kelly via half_kelly_qty() and the
+    method is "half-kelly". Otherwise — no measured expectancy, unusable
+    numbers, or no edge (f* <= 0) — it falls back to the existing fixed
+    fractional size_position() at the risk-per-trade cap and the method is
+    "fixed-fractional". Expectancy is never guessed: None in means
+    fixed-fractional out. Direction-aware: entry > stop sizes a long,
+    stop > entry sizes a short, on the distance |entry - stop| (both
+    size_position() and half_kelly_qty() take entry > stop, so a short
+    swaps the two). ``risk_per_trade`` overrides the policy cap; it
+    defaults to POLICY["risk_per_trade"] (0.5%). Returns (0, method)
+    when the trade cannot be sized.
+    """
+    try:
+        capital = float(capital)
+        entry = float(entry)
+        stop = float(stop)
+    except (TypeError, ValueError):
+        return 0, "fixed-fractional"
+    if capital <= 0 or entry <= 0 or stop <= 0 or entry == stop:
+        return 0, "fixed-fractional"
+    cap = (float(risk_per_trade) if risk_per_trade is not None
+           else POLICY["risk_per_trade"])
+    if cap <= 0:
+        return 0, "fixed-fractional"
+    hi, lo = (entry, stop) if entry > stop else (stop, entry)
+    f = None
+    if isinstance(expectancy, dict):
+        f = kelly_fraction(expectancy.get("win_rate"),
+                           expectancy.get("avg_win"),
+                           expectancy.get("avg_loss"))
+    if f is not None and f > 0:
+        qty = half_kelly_qty(capital, expectancy["win_rate"],
+                             expectancy["avg_win"], expectancy["avg_loss"],
+                             hi, lo, risk_per_trade_cap=cap)
+        return qty, "half-kelly"
+    return size_position(capital, cap, hi, lo), "fixed-fractional"
+
+
 # --- Kelly sizing (half-Kelly, capped) ---------------------------------------
 #
 # Kelly criterion for a trade with win probability p and payoff ratio
@@ -320,6 +365,27 @@ def bracket(entry, stop, risk_reward=2.0):
             "target": round(entry + risk_reward * risk_dist, 2),
             "risk": round(risk_dist, 2),
             "risk_reward": risk_reward}
+
+
+def bracket_short(entry, stop, risk_reward=2.0):
+    """Bracket for a short entry: stop above the entry, target below it
+    at ``risk_reward`` x risk. Mirror of bracket() for shorts.
+
+    Raises ValueError if the stop is not above the entry, or the target
+    is under the 1.5R minimum — such a setup must be rejected, not traded.
+    """
+    entry, stop = float(entry), float(stop)
+    if stop <= entry:
+        raise ValueError("short bracket needs stop > entry")
+    if risk_reward < POLICY["min_risk_reward"]:
+        raise ValueError(
+            f"target {risk_reward}R is below the {POLICY['min_risk_reward']}R minimum")
+    risk_dist = stop - entry
+    return {"stop": round(stop, 2),
+            "target": round(entry - risk_reward * risk_dist, 2),
+            "risk": round(risk_dist, 2),
+            "risk_reward": risk_reward,
+            "side": "SHORT"}
 
 
 def trailing_stop(entry, stop, price, activation_r=1.0):
