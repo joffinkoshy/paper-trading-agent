@@ -1,9 +1,10 @@
-# Architecture — paper-trading-agent v2
+# Architecture — paper-trading-agent v3
 
 **Project:** paper-trading-agent (evolves `~/workspace/lexsi-agent-demo/`, already public at
 https://github.com/joffinkoshy/paper-trading-agent)
-**Date:** 29 December 2026
-**Status:** design for the v2 build. Paper trading only — no real money, no broker,
+**Date:** 29 December 2026 (v3: LLM reasoner, walk-forward validation, Screener.in
+fundamentals, hybrid TF-IDF memory, risk metrics + half-Kelly)
+**Status:** design for the v2 build, updated for v3. Paper trading only — no real money, no broker,
 no credentials, no paid APIs, no API keys.
 
 ## 0. What v2 must be (from the research)
@@ -13,9 +14,12 @@ no credentials, no paid APIs, no API keys.
   semantic + procedural memory, learning in the harness (not the weights),
   self-evaluation (Reflexion-style), bounded retries, loop detection,
   budgets/circuit breakers, and a full audit trail. LLM reasoning is the
-  reference design, but v2 has **no LLM by default** (no paid key): the planner
-  is rule-based with explicit logged reasoning traces, behind a `reasoner`
-  interface an LLM can later plug into. The README must say this plainly.
+  reference design; v3 adds an **optional** LLM reasoner (`llm_reasoner.py`:
+  Gemini free tier and/or local Ollama, key only from `GEMINI_API_KEY`,
+  rule-based fallback when no LLM is available — see README "LLM reasoner
+  (optional)"). The planner is rule-based by default with explicit logged
+  reasoning traces, behind a `reasoner` interface the LLM plugs into. The
+  README must say this plainly.
 - `docs/finance-economics-study.md` — Graham, *The Intelligent Investor*:
   value vs price, margin of safety, Mr. Market, investing-vs-speculation
   justification, risk as permanent loss, diversification, the defensive
@@ -54,12 +58,12 @@ benchmark (Nifty 50 for value; flat/cash for intraday expectancy).
 | `portfolio.py` (rework v1) | Simulated portfolio over the DB: cash, holdings, orders, fills; idempotent fills (stable order ids) | `Portfolio` class; `buy/sell` write `trades` rows; no JSON state files |
 | `tools.py` | Tool registry: every tool declared with name, description, typed args, permission scope; the planner calls tools only through here | `TOOLS: dict`; `call_tool(name, **args) -> ToolResult`; malformed calls rejected by schema before execution |
 | `planner.py` | The Perceive → Plan → Act → Observe loop: goal decomposition, short-horizon re-planning, logged reasoning traces, lesson recall before deciding, pre-execution critique against the mistake log, stopping conditions (max steps, budget, no-progress detection), checkpointing | `run_goal(goal) -> RunReport`; each step appends an `episodes` row |
-| `memory.py` | Memory over SQLite: working (in-run buffer), episodic (episodes table), semantic (lessons table, distilled facts), procedural (strategies table = skill library). Retrieval: keyword + symbol + recency, with re-ranking | `recall(query, kind)`, `remember_episode(...)`, `remember_lesson(...)`, `consolidate()` (summarise old episodes, prune low-signal rows) |
+| `memory.py` | Memory over SQLite: working (in-run buffer), episodic (episodes table), semantic (lessons table, distilled facts), procedural (strategies table = skill library). Retrieval: hybrid — TF-IDF vector similarity + keyword + symbol + recency (weights 0.5 / 0.3 / 0.2, +0.2 symbol bonus); vectors in the `embeddings` table (float32 blobs). The vector part is **lexical, not neural semantic search** (see README): a `sentence-transformers` backend is used automatically when installed, but it is not installed in this environment. New rows are indexed lazily on the next hybrid recall; `reindex_embeddings()` / `python agent.py reindex` rebuilds explicitly. | `recall(query, kind, hybrid=True)`, `remember_episode(...)`, `remember_lesson(...)`, `reindex_embeddings()`, `consolidate()` (summarise old episodes, prune low-signal rows; also drops embeddings of pruned rows) |
 | `journal.py` | Trade journal: every signal, rejection, fill, halt and post-trade review; readable report command | `log(...)`, `report(period) -> text`; `journal` CLI |
 | `learning.py` | Post-trade review: after each run/backtest, write lessons (what failed, why, what changes); mistake log; planner reads applicable lessons before deciding | `review_run(run_id) -> [Lesson]`; `lessons_for(symbol, setup)` |
 | `research.py` | Strategy research: search the web (DuckDuckGo HTML, free, no key) for a trading strategy, fetch a description, encode it as a testable rule set, backtest it, record provenance + pass/fail in the `strategies` table | `research_strategy(query) -> StrategyReport{source_url, rules, backtest, verdict}`; blocked source → record and try another, never invent |
 | `backtest.py` (extend v1) | Evaluation harness: replay a strategy over a real historical window, costs included, return vs buy-and-hold AND vs Nifty 50, win rate, max drawdown, trade count, expectancy per setup, pass/fail verdict | `backtest(strategy, symbols, window) -> BacktestReport`; intraday bars limited to ~60 days by the free API — state the window honestly |
-| `agent.py` (rework v1) | CLI entry: `run`, `backtest`, `journal`, `recall`, `research`, `report`, `learn` | Thin: parse args, call planner/backtest/journal; no strategy logic here |
+| `agent.py` (rework v1) | CLI entry: `run`, `backtest`, `journal`, `recall`, `reindex`, `research`, `report`, `learn` | Thin: parse args, call planner/backtest/journal; no strategy logic here |
 
 ## 2. Data & state
 
@@ -73,6 +77,12 @@ benchmark (Nifty 50 for value; flat/cash for intraday expectancy).
   - `strategies(id, name, mode, source_url, source_desc, rules_json, status, backtest_json, created_ts)`
   - `journal(id, ts, kind, symbol, text)` — signal/rejection/fill/halt/review
   - `runs(id, started_ts, ended_ts, goal, mode, steps, status, summary_json)`
+  - `embeddings(row_kind, row_id, model, dim, vector, updated_ts)` — one
+    float32 vector blob per embedded lesson/episode row (workstream 4);
+    `model` is `"tfidf"` for the stdlib TF-IDF backend, or a
+    sentence-transformers model id when that backend is in use. Rebuilt
+    by `memory.reindex_embeddings()`; rows for pruned lessons/episodes
+    are deleted by `consolidate()`.
 - All writes go through `db.py`; no module opens sqlite3 directly.
 
 ## 3. The planner loop (v2)

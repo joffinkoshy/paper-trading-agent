@@ -279,3 +279,71 @@ bars (22–29 Dec); 15m: 126 bars. Last closes: RELIANCE ₹1,221.00, TCS
 (trend), RSI 28.7; TCS ADX 17.2 (range), RSI 44.1; INFY ADX 17.9 (range),
 RSI 39.8. Screener: all three symbols `data_unavailable` (Yahoo
 fundamentals 401) — recorded, not worked around.
+
+---
+
+# v3 integration verification — 29 Dec 2026 ~23:42 IST (coordinator re-run)
+
+All four v3 workstreams integrated; per-workstream full logs in
+RUN_LOG_LLM.md, RUN_LOG_WF.md, RUN_LOG_FUND.md, RUN_LOG_MEM.md.
+Commands below were re-run by the coordinator against live Yahoo data.
+
+## 1. metrics self-test + intraday run (rule-based default)
+```
+$ python3 metrics.py
+metrics self-test: 31 passed, 0 failed
+$ python3 agent.py run --mode intraday --symbols TCS.NS
+      reason: reasoner: rule-based
+      reason: setup: orb+vwap_pullback -> signal HOLD (orb: ORB window closed (last bar 15:30, no entries after 11:00); vwap_pullback: no uptrend (price must be above VWAP and EMA20 above EMA50))
+reflection: Run 13 passed its goal criteria: 1/1 symbol(s) evaluated, 0 paper trade(s), no stop condition fired.
+```
+
+## 2. mock LLM reasoner + value mode (Screener.in fundamentals)
+```
+$ python3 agent.py run --mode intraday --symbols TCS.NS --reasoner mock
+      reason: reasoner: mock
+      reason: mock LLM: no signal strong enough to trade (canned)
+      reason: decision: HOLD — mock LLM: canned response for plumbing test — no trade
+reflection: Run 14 passed its goal criteria: 1/1 symbol(s) evaluated, 0 paper trade(s), no stop condition fired.
+$ python3 agent.py run --mode value --symbols RELIANCE.NS,TCS.NS,INFY.NS
+      reason: decision: HOLD — Graham value: screen only 3/6 passed (need 6); margin of safety -24% < required 25%
+  step 4 [symbol_cycle:INFY.NS] evaluated: HOLD — Graham value: screen only 3/6 passed (need 6); margin of safety -9% < required 25%
+reflection: Run 15 passed its goal criteria: 3/3 symbol(s) evaluated, 0 paper trade(s), no stop condition fired.
+```
+Value mode now genuinely evaluates (Screener.in): RELIANCE margin −50%, TCS −24%, INFY −9%.
+
+## 3. reindex + recall + plain backtest (metrics)
+```
+$ python3 agent.py reindex
+embeddings backend: tfidf (model tfidf, dim 162)
+indexed: 0 lesson(s), 55 episode(s)
+$ python3 agent.py recall --symbol TCS.NS
+episodes (5): run 15 ... score 0.78; run 11 ... 0.777; run 10 ... 0.777; run 5 ... 0.776; run 2 ... 0.775
+lessons (0): none recorded
+$ python3 agent.py backtest --strategy sma_rsi --days 270
+aggregate: strategy -0.82% vs buy-and-hold -26.28% vs Nifty +10.04% | round trips 9 | expectancy/trade Rs -235.15 | max DD 1.22%
+  aggregate strategy (mean across symbols) metrics: Sharpe -1.39 | Sortino -1.21 | Calmar -0.83 | CAGR -0.84% | profit factor n/a | max DD 0.97%
+VERDICT: FAIL (negative after-cost expectancy; in-sample only — no PASS possible without --walkforward)
+```
+Plain backtest reproduces the v2 numbers exactly (-0.82%, 9 RT, -Rs 235.15) and now prints metrics.
+
+## 4. full walk-forward re-run (coordinator, 29 Dec 2026 ~23:43 IST)
+```
+$ python3 agent.py backtest --all --walkforward --days 270   (exit 0; 8 sections)
+graham_value: VERDICT: SCREEN ONLY
+orb: VERDICT: FAIL — OOS expectancy Rs -108.95 (11 RT), WFE n/a (IS <= 0), hold-out -0.02%, -Rs 64.74 (1 RT)
+vwap_pullback: VERDICT: FAIL — OOS expectancy Rs -13.38 (54 RT), hold-out -0.29%, -Rs 61.71 (14 RT)
+sma_rsi: VERDICT: FAIL — OOS expectancy Rs -204.26 (8 RT), hold-out -0.38%, -Rs 395.89 (2 RT)
+researched_macd_crossover: FAIL — OOS -Rs 222.76 (11 RT)
+researched_rsi_mean_reversion: FAIL — OOS -Rs 102.33 (7 RT)
+researched_bollinger_mean_reversion: FAIL — OOS -Rs 308.71 (10 RT); hold-out +Rs 450.39 (3 RT — not evidence)
+researched_donchian_breakout: FAIL — OOS -Rs 242.63 (12 RT)
+```
+Reproduces the RUN_LOG_WF.md numbers exactly. No strategy passes; all 7 return strategies FAIL with negative after-cost OOS expectancy and are DISABLED. Drawdowns beat buy-and-hold on 9/9 OOS segments.
+
+## 5. report
+```
+$ python3 agent.py report
+cash: Rs 100,000.00 | holdings: none | total value: Rs 100,000.00 | open trades: 0 | closed trades: 0
+Trade journal — last 7 day(s): Entries: 85 (signal=25, rejection=7, review=53)
+```

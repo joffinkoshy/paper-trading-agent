@@ -187,6 +187,76 @@ def size_position(capital, risk, entry, stop):
     return max(qty, 0)
 
 
+# --- Kelly sizing (half-Kelly, capped) ---------------------------------------
+#
+# Kelly criterion for a trade with win probability p and payoff ratio
+# b = avg_win / avg_loss (both in Rs per trade, after costs):
+#     f* = p - (1 - p) / b
+# f* is the fraction of capital to RISK on the trade (the wager), not the
+# fraction to invest: qty = (capital * f*) / (entry - stop). Full Kelly
+# is notoriously aggressive and assumes the measured win rate and payoff
+# are exact, so this module sizes at HALF Kelly (f*/2) and then applies
+# two hard caps that half-Kelly alone can never exceed:
+#   * the existing risk-per-trade cap (default 0.5% of capital), and
+#   * the 25% position cap (qty * entry <= 25% of capital).
+# When no measured expectancy exists (win_rate / avg_win / avg_loss
+# unknown or non-positive), sizing falls back to the existing fixed
+# fractional size_position() at the risk-per-trade cap — Kelly is never
+# guessed from unmeasured numbers.
+
+def kelly_fraction(win_rate, avg_win, avg_loss):
+    """Kelly fraction f* = p - (1-p)/b, clipped to [0, 1], or None.
+
+    ``win_rate`` is p in [0, 1]; ``avg_win`` / ``avg_loss`` are mean
+    P&L magnitudes in Rs per trade (avg_loss positive). Returns None
+    when the inputs cannot support a Kelly estimate (missing,
+    non-numeric, win_rate outside [0, 1], or avg_win/avg_loss <= 0).
+    A negative raw f* (no edge) clips to 0 — never a short, never a
+    negative size. f* above 1 clips to 1.
+    """
+    try:
+        p = float(win_rate)
+        w = float(avg_win)
+        l = float(avg_loss)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= p <= 1.0) or w <= 0 or l <= 0:
+        return None
+    b = w / l
+    f = p - (1.0 - p) / b
+    return max(0.0, min(1.0, f))
+
+
+def half_kelly_qty(capital, win_rate, avg_win, avg_loss, entry, stop,
+                   risk_per_trade_cap=0.005):
+    """Shares sized by half-Kelly, never exceeding the risk cap.
+
+    Risk rupees = capital * (f*/2), capped at capital * risk_per_trade_cap
+    (default 0.5%, the existing policy) and at the 25% position cap
+    (qty * entry <= 25% of capital). Returns 0 when the trade cannot be
+    sized (non-positive capital/entry, entry <= stop, or a zero Kelly
+    fraction). When win_rate/avg_win/avg_loss are unknown or unusable,
+    falls back to size_position(capital, risk_per_trade_cap, entry, stop)
+    — the existing fixed-fractional size.
+    """
+    try:
+        capital = float(capital)
+        entry = float(entry)
+        stop = float(stop)
+        cap = float(risk_per_trade_cap)
+    except (TypeError, ValueError):
+        return 0
+    if capital <= 0 or entry <= 0 or entry <= stop or cap <= 0:
+        return 0
+    f = kelly_fraction(win_rate, avg_win, avg_loss)
+    if f is None:
+        return size_position(capital, cap, entry, stop)
+    risk_rupees = min(capital * (f / 2.0), capital * cap)
+    qty = int(risk_rupees // (entry - stop))
+    cap_qty = int(0.25 * capital // entry)
+    return max(0, min(qty, cap_qty))
+
+
 # --- Indian cost model -------------------------------------------------------
 
 def indian_costs(turnover, side="buy", mode="delivery"):

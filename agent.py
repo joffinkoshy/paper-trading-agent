@@ -14,10 +14,14 @@ state lives in ``agent.db`` (ARCHITECTURE.md s.2).
 Commands (ARCHITECTURE.md s.6):
     python agent.py run --mode intraday --symbols RELIANCE.NS,TCS.NS,INFY.NS
     python agent.py run --mode value --symbols RELIANCE.NS,TCS.NS,INFY.NS
+    python agent.py run --mode intraday --symbols TCS.NS --reasoner mock
+    python agent.py run --mode intraday --symbols TCS.NS --reasoner gemini
     python agent.py backtest --strategy orb --symbols RELIANCE.NS --days 60
     python agent.py backtest --all --days 270
+    python agent.py backtest --all --walkforward --days 270
     python agent.py journal --days 7
     python agent.py recall --symbol TCS.NS
+    python agent.py reindex
     python agent.py research --query "opening range breakout strategy rules"
     python agent.py learn --run <run_id>
     python agent.py report
@@ -42,11 +46,11 @@ def _symbols(text):
 
 
 def cmd_run(args):
-    """run --mode intraday|value --symbols ... -> planner.run_goal."""
+    """run --mode intraday|value --symbols ... [--reasoner ...] -> planner.run_goal."""
     report = planner.run_goal({
         "mode": args.mode,
         "symbols": _symbols(args.symbols) or list(DEFAULT_SYMBOLS),
-    })
+    }, reasoner_name=args.reasoner)
     print(f"run {report.run_id}: {report.status} — {report.goal}")
     print(f"steps: {len(report.steps)} | paper trades: {len(report.trades)}")
     for s in report.steps:
@@ -65,13 +69,15 @@ def cmd_run(args):
 
 
 def cmd_backtest(args):
-    """backtest --strategy ... | --all --days N -> backtest.py harness."""
+    """backtest --strategy ... | --all --days N [--walkforward] -> backtest.py harness."""
     argv = []
     if args.all:
         argv.append("--all")
     else:
         argv += ["--strategy", args.strategy]
     argv += ["--days", str(args.days)]
+    if args.walkforward:
+        argv.append("--walkforward")
     if args.symbols:
         argv += ["--symbols", args.symbols]
     return backtest.main(argv)
@@ -105,6 +111,16 @@ def cmd_recall(args):
         print(f"    why: {les.get('why')}")
         print(f"    change: {les.get('change')} "
               f"(applied {les.get('applied_count', 0)}x)")
+    return 0
+
+
+def cmd_reindex(args):
+    """reindex -> memory.reindex_embeddings (rebuild vector index)."""
+    summary = memory.reindex_embeddings()
+    print(f"embeddings backend: {summary.get('backend')}"
+          f" (model {summary.get('model')}, dim {summary.get('dim')})")
+    print(f"indexed: {summary.get('lessons', 0)} lesson(s), "
+          f"{summary.get('episodes', 0)} episode(s)")
     return 0
 
 
@@ -183,6 +199,13 @@ def main(argv=None):
                        choices=["intraday", "value"])
     p_run.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS),
                        help="comma-separated, e.g. RELIANCE.NS,TCS.NS")
+    p_run.add_argument("--reasoner", default="auto",
+                       choices=["auto", "rule", "gemini", "ollama", "mock"],
+                       help="reasoner backend: auto (Gemini if "
+                            "GEMINI_API_KEY is set, else Ollama if reachable, "
+                            "else rule-based), rule, gemini, ollama or mock "
+                            "(plumbing test only). Unavailable LLM backends "
+                            "fall back to rule-based.")
     p_run.set_defaults(func=cmd_run)
 
     p_bt = sub.add_parser("backtest", help="Backtest a strategy (or all)")
@@ -192,6 +215,9 @@ def main(argv=None):
                       help="backtest every registered strategy")
     p_bt.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
     p_bt.add_argument("--days", type=int, default=270)
+    p_bt.add_argument("--walkforward", action="store_true",
+                      help="walk-forward validation + final hold-out; "
+                           "only this mode can report PASS")
     p_bt.set_defaults(func=cmd_backtest)
 
     p_j = sub.add_parser("journal", help="Show the trade journal")
@@ -201,6 +227,11 @@ def main(argv=None):
     p_r = sub.add_parser("recall", help="Recall episodes/lessons for a symbol")
     p_r.add_argument("--symbol", required=True, help="e.g. TCS.NS")
     p_r.set_defaults(func=cmd_recall)
+
+    p_re = sub.add_parser("reindex",
+                          help="Rebuild the memory vector index "
+                               "(embeddings table)")
+    p_re.set_defaults(func=cmd_reindex)
 
     p_res = sub.add_parser("research", help="Research a strategy on the web")
     p_res.add_argument("--query", required=True)

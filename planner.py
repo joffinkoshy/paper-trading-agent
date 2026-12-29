@@ -2,15 +2,22 @@
 
 PAPER TRADING ONLY. Simulated cash, no broker, no real orders, no login.
 
-Reasoning is RULE-BASED, not an LLM: there is no model call, no paid
-key and no network call made for reasoning. Every decision is produced
-by deterministic rules over fetched market data, indicator values, the
-risk engine and the lesson log, and every step records an explicit
-reasoning trace (regime, setup, signal, risk, lesson check) in the
-journal and in the ``episodes`` table. The ``Reasoner`` interface below
-is the seam an LLM can later plug into: a future LLM reasoner only has
-to implement ``reason(ctx) -> dict`` with the same trace shape, and the
-loop, the tools and the stopping conditions stay unchanged.
+Reasoning is RULE-BASED by default, not an LLM: there is no model call,
+no paid key and no network call made for reasoning. Every decision is
+produced by deterministic rules over fetched market data, indicator
+values, the risk engine and the lesson log, and every step records an
+explicit reasoning trace (regime, setup, signal, risk, lesson check) in
+the journal and in the ``episodes`` table. The ``Reasoner`` interface
+below is the seam an LLM plugs into: ``llm_reasoner.py`` provides
+optional Gemini / Ollama / mock reasoners behind the same
+``reason(ctx) -> dict`` shape, selected with ``run_goal(..., 
+reasoner_name=...)`` or the ``AGENT_REASONER`` env var
+(auto|rule|gemini|ollama|mock). With no key and no Ollama server the
+planner falls back to the rules and runs exactly as before; an LLM
+answer is advisory only — malformed or unsafe replies fall back to the
+rule-based decision and the rule safety vetoes (exit first, vetoed BUY
+stays HOLD) always win. The loop, the tools and the stopping conditions
+stay unchanged either way.
 
 Loop (ARCHITECTURE.md s.3):
 
@@ -49,6 +56,7 @@ Public contract (ARCHITECTURE.md s.1): ``run_goal(goal) -> RunReport``.
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -68,6 +76,11 @@ try:
     import risk
 except ImportError:  # pragma: no cover - risk.py ships in the same folder
     risk = None
+
+try:
+    import llm_reasoner
+except ImportError:  # pragma: no cover - llm_reasoner.py ships here too
+    llm_reasoner = None
 
 try:
     from portfolio import Portfolio
@@ -249,13 +262,20 @@ class _NoProgressStop(Exception):
 
 class _Planner:
     def __init__(self, goal_text, mode, symbols, budget_seconds, max_steps,
-                 reasoner=None, db_path=None):
+                 reasoner=None, reasoner_name=None, db_path=None):
         self.goal_text = goal_text
         self.mode = mode
         self.symbols = symbols
         self.budget_seconds = budget_seconds
         self.max_steps = max_steps
         self.reasoner = reasoner or RuleBasedReasoner()
+        # Name recorded on every step's trace and the run-started journal
+        # line (e.g. "rule-based", "gemini", "ollama", "mock", or a
+        # "rule-based (fallback: ...)" note when an LLM was unavailable).
+        self.reasoner_name = (
+            reasoner_name
+            or getattr(self.reasoner, "name", None)
+            or "rule-based")
         self.db_path = db_path
         self.mem = memory.Memory(db_path)
         self.started_mono = time.monotonic()
@@ -549,7 +569,10 @@ class _Planner:
                "lessons": lessons, "critique_flags": flags,
                "risk": risk_info, "exit_reason": exit_reason}
         reasoned = self.reasoner.reason(ctx)
-        step["reason"] = reasoned["trace"]
+        step["reason"] = list(reasoned["trace"])
+        # Every step's trace records which reasoner made the decision.
+        if not step["reason"] or not str(step["reason"][0]).startswith("reasoner:"):
+            step["reason"].insert(0, f"reasoner: {self.reasoner_name}")
         decision = reasoned["decision"]
 
         # 5. act: exactly ONE state-changing tool call.
@@ -723,25 +746,44 @@ class _Planner:
 
 
 def run_goal(goal, budget_seconds=None, max_steps=None, reasoner=None,
-             db_path=None):
+             reasoner_name=None, db_path=None):
     """Run one goal through the Perceive -> Plan -> Act -> Observe loop.
 
     Returns a RunReport. See the module docstring for the goal shape,
     the rule-based reasoning note, and the stopping conditions.
+
+    ``reasoner`` (a ``Reasoner`` instance) wins when given; otherwise
+    ``reasoner_name`` ("auto" | "rule" | "gemini" | "ollama" | "mock", or
+    the ``AGENT_REASONER`` env var, default "rule") is resolved via
+    ``llm_reasoner.select_reasoner`` — it never raises and falls back to
+    the rule-based reasoner when the requested LLM backend is
+    unavailable, so the default run is exactly the rule-based run.
     """
     goal_text, mode, symbols, budget, steps_cap = _parse_goal(goal)
     if budget_seconds is not None:
         budget = int(budget_seconds)
     if max_steps is not None:
         steps_cap = int(max_steps)
+    if reasoner is None:
+        if reasoner_name is None:
+            reasoner_name = os.environ.get("AGENT_REASONER", "rule")
+        if llm_reasoner is not None:
+            reasoner, resolved_name = llm_reasoner.select_reasoner(reasoner_name)
+            reasoner_name = resolved_name
+        else:
+            reasoner = RuleBasedReasoner()
+            reasoner_name = "rule-based"
     planner = _Planner(goal_text, mode, symbols, budget, steps_cap,
-                       reasoner=reasoner, db_path=db_path)
+                       reasoner=reasoner, reasoner_name=reasoner_name,
+                       db_path=db_path)
     planner._open_run()
     subtasks = _decompose(goal_text, mode, symbols)
+    if "fallback:" in reasoner_name:
+        print(f"reasoner: {reasoner_name}")
     journal.log("review", "",
                 f"run {planner.run_id} started: goal '{goal_text}' | "
                 f"sub-tasks: {', '.join(subtasks)} | max_steps={steps_cap}, "
-                f"budget={budget}s (rule-based planner, no LLM)")
+                f"budget={budget}s (reasoner: {reasoner_name})")
     status = "pass"
     try:
         if not planner._perceive_portfolio():
@@ -784,16 +826,23 @@ def run_goal(goal, budget_seconds=None, max_steps=None, reasoner=None,
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Paper-trading planner loop (rule-based, no LLM).")
+        description="Paper-trading planner loop (rule-based by default; "
+                    "optional LLM reasoner via --reasoner).")
     ap.add_argument("--mode", default="intraday", choices=["intraday", "value"])
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
     ap.add_argument("--budget-seconds", type=int, default=DEFAULT_BUDGET_SECONDS)
     ap.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    ap.add_argument("--reasoner", default="rule",
+                    choices=["auto", "rule", "gemini", "ollama", "mock"],
+                    help="reasoner backend (default rule-based; auto uses "
+                         "Gemini if GEMINI_API_KEY is set, else Ollama if "
+                         "reachable, else rules)")
     args = ap.parse_args(argv)
     report = run_goal({"mode": args.mode,
                        "symbols": [s.strip() for s in args.symbols.split(",") if s.strip()],
                        "budget_seconds": args.budget_seconds,
-                       "max_steps": args.max_steps})
+                       "max_steps": args.max_steps},
+                      reasoner_name=args.reasoner)
     print(f"run {report.run_id}: {report.status} — {report.goal}")
     print(f"steps: {len(report.steps)} | trades: {len(report.trades)}")
     for s in report.steps:

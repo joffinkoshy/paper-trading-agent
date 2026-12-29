@@ -35,6 +35,7 @@ TABLES = (
     "journal",
     "runs",
     "observations",
+    "embeddings",
 )
 
 SCHEMA_SQL = """
@@ -139,6 +140,25 @@ CREATE INDEX IF NOT EXISTS idx_lessons_symbol_setup ON lessons (symbol, setup);
 CREATE INDEX IF NOT EXISTS idx_journal_ts_kind ON journal (ts, kind);
 CREATE INDEX IF NOT EXISTS idx_observations_run_step ON observations (run_id, step);
 CREATE INDEX IF NOT EXISTS idx_runs_started_ts ON runs (started_ts);
+
+-- Vector / lexical retrieval for memory.py (workstream 4). One row per
+-- embedded lesson/episode. ``vector`` is a little-endian float32 blob of
+-- length ``dim``; ``model`` names the backend that produced it
+-- ("tfidf" for the stdlib TF-IDF backend, or a sentence-transformers
+-- model id such as "all-MiniLM-L6-v2" when that backend is available).
+-- Rows are replaced wholesale by ``memory.reindex_embeddings`` and
+-- deleted when their lesson/episode is pruned by ``consolidate``.
+CREATE TABLE IF NOT EXISTS embeddings (
+    row_kind    TEXT,           -- 'lessons' | 'episodes'
+    row_id      INTEGER,
+    model       TEXT,
+    dim         INTEGER,
+    vector      BLOB,
+    updated_ts  TEXT,
+    PRIMARY KEY (row_kind, row_id)
+);
+CREATE INDEX IF NOT EXISTS idx_embeddings_kind_model
+    ON embeddings (row_kind, model);
 """
 
 
