@@ -1,99 +1,157 @@
 # paper-trading-agent
 
-A small, real, working **paper-trading agent** in plain Python. It watches a
-few NSE stocks, forms a plan each run, uses tools to fetch prices and compute
-indicators, checks risk limits before trading, and remembers what it did.
+A fully developed **paper-trading agent** in plain Python. It watches NSE
+stocks, plans with a Perceive → Plan → Act → Observe loop, uses typed tools,
+keeps working + episodic + semantic + procedural memory in SQLite, journals
+every signal and trade, learns lessons from failures, researches trading
+strategies on the web, backtests them with a realistic Indian cost model, and
+disables any setup whose after-cost expectancy is negative.
 
-> **PAPER TRADING ONLY.** The portfolio is simulated cash (₹1,00,000 starting
-> balance) stored in a local JSON file. There is no broker, no live order, no
-> login and no credential of any kind. Nothing here places a real trade.
+> **PAPER TRADING ONLY.** The portfolio is simulated cash (₹1,00,000
+> starting balance) stored in a local SQLite database (`agent.db`). There is
+> no broker, no live order, no login and no credential of any kind. Nothing
+> here places a real trade. **Not financial advice.**
 
-## What it does
+## What it is — and what it is not
 
-Each run of `agent.py` follows a planner / reasoning loop:
+- **Rule-based planner, no LLM.** The planner reasons with explicit logged
+  traces (regime, setup, risk, lesson check) and a `Reasoner` interface an
+  LLM can later plug into. It does not claim LLM reasoning.
+- **Two modes, one risk engine.** Graham value investing and Gujral
+  intraday trading are kept separate, not mixed: `--mode value` (delivery,
+  defensive screen + margin of safety + allocation) and `--mode intraday`
+  (opening-range breakout + VWAP pullback, hard 15:15 IST square-off).
+- **It learns, but it has not learned to make money.** Every strategy
+  backtested so far has negative after-cost expectancy and is disabled by
+  the harness's own rule. See "Evaluation" below.
 
-1. **Observe** — fetches 1 year of daily closes per symbol from Yahoo
-   Finance's free chart API (no key).
-2. **Recall** — looks up past episodes for each symbol from `memory.json`
-   (what it decided last time, and what the portfolio was worth then).
-3. **Plan** — computes SMA(20), SMA(50) and RSI(14) and derives a signal:
-   - **BUY** — SMA20 above SMA50 (uptrend) and RSI < 70 (not overbought)
-   - **SELL** — SMA20 below SMA50, or RSI > 75 (overbought)
-   - **HOLD** — otherwise
-4. **Risk check** — before any buy, a position-sizing tool caps exposure at
-   25% of portfolio value per symbol; a stop-loss rule sells any holding
-   down 8%+ from its average cost, overriding the signal.
-5. **Revise** — if a risk check fails, the trade is skipped and the reason
-   is recorded; if a data fetch fails, that symbol is skipped and the run
-   continues with the rest.
-6. **Act** — simulated trades are written to `portfolio.json`.
-7. **Remember** — an episodic record of the run's decisions and the
-   mark-to-market portfolio value is appended to `memory.json`.
+## Foundations (researched 29 Dec 2026)
+
+- **Agent design** — `docs/agent-features-checklist.md`: 45 features from
+  Anthropic's "Building effective agents", Reflexion (NeurIPS 2023) and 16
+  other sources.
+- **Finance & economics** — `docs/finance-economics-study.md`: Benjamin
+  Graham, *The Intelligent Investor* (value vs price, margin of safety,
+  Mr. Market, defensive screen, 25–75% allocation, behavioural guardrails);
+  Malkiel kept as the index benchmark / null hypothesis.
+- **Indian day trading** — `docs/indian-day-trading-study.md`: Ashwani
+  Gujral, *How to Make Money in Intraday Trading* (ADX regime filter, ORB,
+  VWAP, 0.5% risk/trade, 15:15 square-off, 2% daily-loss halt, Indian
+  costs). Both study notes are honest that they come from summaries/reviews,
+  not cover-to-cover reads.
+- **Architecture** — `docs/ARCHITECTURE.md`: module breakdown, DB schema,
+  planner loop, costs and honesty rules.
 
 ## How to run it
 
 ```bash
 pip install -r requirements.txt   # only requests; stdlib otherwise
-python agent.py                   # one run on RELIANCE.NS, TCS.NS, INFY.NS
-python agent.py RELIANCE.NS       # run on specific symbols
-python agent.py --show            # portfolio state, no trading
-python agent.py --recall TCS.NS   # past episodes for a symbol
-python backtest.py                # backtest the strategy (see below)
+python agent.py run --mode intraday --symbols RELIANCE.NS,TCS.NS,INFY.NS
+python agent.py run --mode value --symbols RELIANCE.NS,TCS.NS,INFY.NS
+python agent.py backtest --strategy orb --symbols RELIANCE.NS --days 60
+python agent.py backtest --all --days 270
+python agent.py journal --days 7
+python agent.py recall --symbol TCS.NS
+python agent.py research --query "opening range breakout strategy rules"
+python agent.py learn --run 4
+python agent.py report
 ```
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `agent.py` | Planner/reasoning loop, CLI |
-| `market.py` | Tool: price history via Yahoo Finance chart API |
-| `indicators.py` | Tools: SMA, RSI, signal derivation |
-| `portfolio.py` | Tools: position sizing, stop-loss, persistent portfolio + episodic memory |
-| `backtest.py` | Evaluation harness (see below) |
-| `portfolio.json` | Persistent simulated portfolio (created on first run) |
-| `memory.json` | Episodic memory of past runs (created on first run) |
+| `agent.py` | CLI only (run / backtest / journal / recall / research / learn / report) |
+| `agent_v1.py` | The original v1 single-file agent, preserved for history |
+| `planner.py` | Perceive → Plan → Act → Observe loop, reasoning traces, lesson recall, pre-execution critique, stopping conditions, checkpointing |
+| `config.py` | Policy constants + written investment policy (0.5% risk/trade, 2% daily-loss halt, 15:15 square-off, Graham 25–75% allocation, Indian cost rates verified against Zerodha 29 Dec 2026) |
+| `db.py` | SQLite `agent.db`, all SQL lives here (trades, episodes, lessons, strategies, journal, runs, observations) |
+| `market.py` | Price data via Yahoo Finance free chart API (daily + 5m/15m intraday), retries with backoff, never invents prices |
+| `indicators.py` | SMA, EMA, RSI, MACD, ATR, ADX, VWAP, pivot points, previous-day high/low |
+| `screener.py` | Graham defensive screen (parameterised); returns `data_unavailable` when fundamentals are blocked — never a guessed pass |
+| `strategies.py` | Strategy registry with provenance: `sma_rsi`, `orb`, `vwap_pullback`, `graham_value`, plus researched strategies |
+| `risk.py` | Position sizing (risk ÷ stop distance), bracket/trailing stops, limits, Indian cost model |
+| `portfolio.py` | Simulated portfolio over the DB (FIFO closes, idempotent fills, 25% position cap) |
+| `tools.py` | Tool registry — 10 schema-validated tools the planner calls |
+| `memory.py` | Working, episodic, semantic and procedural memory over SQLite, with retrieval and consolidation |
+| `journal.py` | Trade journal (signals, rejections, fills, halts, reviews) + readable report |
+| `learning.py` | Post-trade review, lesson extraction, mistake log, pre-execution critique |
+| `research.py` | Web strategy research (DuckDuckGo HTML, free, no key): fetch, encode, backtest, record provenance |
+| `backtest.py` | Evaluation harness: costs included, return vs buy-and-hold and Nifty 50, win rate, max drawdown, expectancy, pass/fail verdict |
+| `agent.db` | SQLite state (created on first run) |
+| `portfolio.json`, `memory.json` | v1 state files — history only, no longer read |
 | `RUN_LOG.md` | Real terminal output from the verification runs |
+| `docs/` | Research notes and architecture |
 
-## Evaluation — backtest
+## How the agent works (one run)
 
-`backtest.py` replays the same strategy day by day over ~9 months of history
-for RELIANCE.NS, TCS.NS and INFY.NS, with no lookahead, and reports strategy
-return vs buy-and-hold, trade count, win rate and max drawdown.
+1. **Perceive** — re-read ground truth: portfolio from the DB, market via tools.
+2. **Recall** — lessons and episodes for this symbol/setup from memory.
+3. **Reason** — explicit logged trace: regime (ADX), setup/signal, risk, lesson check.
+4. **Critique** — pre-execution check against the mistake log; a plan matching a known past error is revised (a flagged BUY becomes HOLD).
+5. **Act** — exactly one state-changing tool call; the result feeds the next observation.
+6. **Checkpoint** — each step persisted to the episodes table.
+7. **Evaluate & reflect** — pass/fail vs goal criteria, Reflexion-style verbal reflection on failure, lessons written by `learn`.
 
-Real results from 29 Dec 2026 (full output in `RUN_LOG.md`):
+Stopping conditions: max 12 steps, wall-clock budget, no-progress detection
+(same failing call 3× → reflect once, then stop with a handoff packet in the
+journal). Transient failures retry ≤2 with backoff; permanent errors are never
+blind-retried.
 
-| Symbol | Strategy | Buy-and-hold | Trades | Win rate | Max DD (strategy / B&H) |
-|---|---|---|---|---|---|
-| RELIANCE.NS | −4.85% | −12.17% | 10 | 0.0% | 4.85% / 20.88% |
-| TCS.NS | −1.79% | +0.24% | 5 | 0.0% | 3.59% / 24.05% |
-| INFY.NS | −4.13% | −14.71% | 5 | 50.0% | 4.55% / 26.81% |
+## Evaluation — backtest (real results, 29 Dec 2026; full output in `RUN_LOG.md`)
 
-Overall: **PASS** on the harness's own criteria (all symbols completed, trades
-happened, strategy drawdown < buy-and-hold drawdown on all three symbols).
-Read honestly: the strategy **lost money on all three symbols** in this
-down-trending period — it lost *less* than buy-and-hold on two of them and
-cut drawdowns sharply, but it did not make money. It is a risk-control demo,
-not a profitable strategy.
+270-day daily window (2025-12-29 → 2026-12-29), ₹1,00,000 per symbol,
+Indian costs on every trade. Nifty 50 returned **+10.04%** over the window.
+
+| Strategy | Return | Buy-and-hold | Round trips | Win rate | Max DD | Expectancy/trade (after costs) | Verdict |
+|---|---|---|---|---|---|---|---|
+| sma_rsi | −0.82% | −26.28% | 9 | 0% | 1.22% | −₹235.15 (−0.49R) | FAIL — DISABLED |
+| orb (60d, 5m) | −1.11% | +9.86% | 28 | 17–50% | 1.57% | −₹119.03 | FAIL — DISABLED |
+| vwap_pullback (60d, 5m) | −1.23% | +9.86% | 131 | 31–42% | 2.49% | −₹28.16 (−0.06R) | FAIL — DISABLED |
+| graham_value | SCREEN ONLY | — | — | — | — | — | no fundamentals (Yahoo 401) |
+
+Researched strategies (web, encoded, backtested, provenance recorded):
+`researched_macd_crossover` −0.89%, −₹141.14/trade (19 RT);
+`researched_rsi_mean_reversion` −0.44%, −₹77.33/trade (16 RT);
+`researched_bollinger_mean_reversion` −1.02%, −₹170.84/trade (18 RT);
+`researched_donchian_breakout` −1.30%, −₹325.17/trade (12 RT).
+All FAIL — DISABLED.
+
+Honest reading: **no strategy tested so far makes money after Indian costs.**
+vwap_pullback is closest to viable (131 occurrences, only −0.06R/trade —
+roughly break-even gross, costs eat it). sma_rsi won 0 of 9 round trips but
+cut drawdowns to ~1% vs 27–42% for buy-and-hold. The agent's correct output
+right now is "no edge found" — and the Malkiel check says the index wins.
+The value of the build is the machinery (loop, memory, learning, research,
+harness), not the strategies.
 
 ## Known limitations (read before claiming anything about this project)
 
-- **Heuristic strategy, no learning.** The planner is rule-based (SMA
-  crossover + RSI). There is no LLM and no model training; "reasoning" is
-  explicit if/then logic.
+- **Rule-based planner, no LLM.** "Reasoning" is explicit if/then logic
+  with logged traces. An LLM reasoner can plug into the `Reasoner`
+  interface later; it is not there now.
 - **No live execution.** Paper only. No broker integration is planned.
-- **Free data, no guarantees.** Prices come from Yahoo Finance's public
-  chart endpoint, which can rate-limit or change; there is no data-quality
-  validation beyond a minimum bar count.
-- **Backtest is simplified.** No transaction costs, taxes or slippage; trades
-  execute at the daily close; only three symbols and one ~9-month window
-  were tested. Results do not generalise.
-- **Memory is keyword/JSON, not vector search.** Recall matches symbols
-  exactly; there is no semantic retrieval.
+- **Yahoo fundamentals are blocked (HTTP 401) from this environment**, so
+  the Graham screen and value mode cannot evaluate any stock right now.
+  The agent reports this instead of guessing. Price data via the chart API
+  works.
+- **Intraday backtests are limited to ~60 days** by the free API's 5m/15m
+  history. sma_rsi and orb verdicts are provisional (9 and 28 round trips
+  — below the 50-occurrence standard).
+- **Backtest is simplified.** Trades at bar close; slippage is a stated
+  0.05%/leg estimate, not measured; only three symbols and one window were
+  tested. Results do not generalise.
+- **Memory retrieval is keyword + symbol + recency**, not vector/semantic
+  search.
+- **Research encoding covers 5 pattern families** (MACD crossover, RSI mean
+  reversion, SMA 50/200, Donchian breakout, Bollinger mean reversion); other
+  strategies are recorded as not encodable, not forced into a pattern.
 - **Not financial advice.** This is a learning project. Do not trade real
   money based on it.
 
 ## Author
 
 Joffin Koshy — B.Tech Mechanical, IIT Guwahati. Python, RAG/LLMs, PyTorch.
-Built as a demonstrable agent project: planner loop, tool use, persistent
-state/memory, and an evaluation harness.
+Built as a demonstrable agent project: planner loop, tool use, SQLite
+memory, journal, learning from mistakes, web strategy research, and an
+evaluation harness.
